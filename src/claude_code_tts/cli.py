@@ -2126,6 +2126,10 @@ def cmd_summon(args: argparse.Namespace) -> None:
         print("Voice ledger write failed; summoning anyway", file=sys.stderr)
     write_queue_message(text, cfg, extra=extra)
     print(f"Summon {msg_id} queued for {session_id}, output volume at least {args.volume}")
+    if getattr(args, "no_wait", False):
+        # The caller's job ends at the queue (a hub's tap, 9.96.0): queued is success for it.
+        # The daemon writes the outcome to the room's ledger as for any summon.
+        sys.exit(0)
     if args.wait <= 0:
         # Queued is not heard: exit 0 means it played, and nobody waited to learn that.
         print(f"Summon {msg_id}: queued, not waited for (--wait 0); exit 1 until an outcome says played",
@@ -5269,8 +5273,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument(
         "--volume", type=int, default=SUMMON_DEFAULT_VOLUME, help="Output volume floor while it plays, 1-100 (macOS)"
     )
-    p.add_argument(
-        "--wait", type=float, default=SUMMON_DEFAULT_WAIT_S, help="Seconds to wait for the outcome; 0 queues and exits"
+    waiting = p.add_mutually_exclusive_group()
+    waiting.add_argument(
+        "--wait", type=float, default=SUMMON_DEFAULT_WAIT_S,
+        help="Seconds to wait for the outcome; 0 queues and exits 1 (queued is not heard)",
+    )
+    waiting.add_argument(
+        "--no-wait", action="store_true",
+        help="Queue it and exit 0 at once; for a caller whose job ends at the queue (exit 1 refused or no daemon)",
     )
     p.add_argument(
         "--sound",

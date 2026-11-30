@@ -347,6 +347,48 @@ def test_no_daemon_is_exit_1_and_nothing_queued(home: Path) -> None:
     assert not list((home / "queue").glob("*.json")) if (home / "queue").exists() else True
 
 
+# --- --no-wait: a caller whose job ends at the queue (a hub's tap, 9.96.0) --------------------
+
+
+def _run_main(argv: list[str], queue_dir: Path, *, healthy: bool = True, raw: dict | None = None) -> int:
+    """The summon through the real parser, as a caller with no shell execs it."""
+    from claude_code_tts import cli, msgqueue
+
+    with (
+        patch.object(msgqueue, "QUEUE_DIR", queue_dir),
+        patch("claude_code_tts.audio.daemon_healthy", return_value=healthy),
+        patch.object(cli, "get_session_id", return_value=ROOM),
+        patch.object(cli, "load_raw_config", return_value=raw or {}),
+        pytest.raises(SystemExit) as e,
+    ):
+        cli.main(argv)
+    return int(e.value.code or 0)
+
+
+def test_no_wait_queues_and_exits_0_with_a_text_that_begins_with_a_dash(home: Path) -> None:
+    assert _run_main(["summon", "--no-wait", "--", "-n JMO, the gpg bridge is cold"], home / "queue") == 0
+    (f,) = list((home / "queue").glob("*.json"))
+    msg = json.loads(f.read_text())
+    assert (msg["text"], msg["summon"], msg["session_id"]) == ("-n JMO, the gpg bridge is cold", True, ROOM)
+    (row,) = ledger.read(ROOM)
+    assert row["id"] == msg["id"]
+
+
+def test_no_wait_still_exits_1_when_refused_or_no_daemon(home: Path) -> None:
+    refused = {"summon_from": ["bob--claude--b"]}
+    assert _run_main(["summon", "--no-wait", "--", "help"], home / "queue", raw=refused) == 1
+    assert _run_main(["summon", "--no-wait", "--", "help"], home / "queue", healthy=False) == 1
+    assert not (home / "queue").exists() or not list((home / "queue").glob("*.json"))
+
+
+def test_no_wait_with_wait_is_a_usage_error(home: Path) -> None:
+    assert _run_main(["summon", "--no-wait", "--wait", "5", "--", "help"], home / "queue") == 2
+
+
+def test_wait_0_keeps_its_exit_1(home: Path) -> None:
+    assert _run_main(["summon", "--wait", "0", "--", "help"], home / "queue") == 1
+
+
 # --- the daemon --------------------------------------------------------------------------------
 
 
