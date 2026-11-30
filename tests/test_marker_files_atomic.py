@@ -116,6 +116,17 @@ class TestAnnouncementUnderHold:
         played: list[str] = []
         with patch.object(d, "daemon_generate_speech", lambda text, persona, path: Path(path).write_text("wav") or True), \
              patch.object(d, "daemon_play_audio", lambda path, *a, **k: played.append(Path(path).name)), \
-             patch.object(d, "get_persona_config", lambda p: {"speed": 2.0, "speed_method": "playback"}):
+             patch.object(d, "get_persona_config", lambda p: {"speed": 2.0, "speed_method": "playback"}), \
+             patch.object(d, "load_raw_config", lambda: {"muted": False, "default_muted": False}):
             d.speak_announcement("hello")
         assert played == ["tts_daemon_announce.wav"]
+
+    def test_a_mac_muted_with_mute_all_logs_instead_of_speaking(self, state_dir):
+        # 2026-11-29: a Mac muted with mute --all, its hold released, then an upgrade restart.
+        st.set_paused(False)
+        said: list[str] = []
+        with patch.object(d, "daemon_generate_speech", lambda *a, **k: pytest.fail("synthesized under mute --all")), \
+             patch.object(d, "load_raw_config", lambda: {"muted": True, "default_muted": True}), \
+             patch.object(d, "log", lambda m, level="INFO": said.append(m)):
+            d.speak_announcement("Voice daemon online. Ready when you are.")
+        assert said == ["Muted (claude-tts mute --all), so not spoken: Voice daemon online. Ready when you are."]

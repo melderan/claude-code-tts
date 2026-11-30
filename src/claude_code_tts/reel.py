@@ -49,7 +49,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from claude_code_tts.config import TTS_CONFIG_DIR, atomic_write_json
+from claude_code_tts.config import TTS_CONFIG_DIR, atomic_write_json, session_muted
 
 REEL_DIR = TTS_CONFIG_DIR / "reel"
 STATUS_FILE = REEL_DIR / "status.json"
@@ -614,7 +614,10 @@ class ReelWatch:
     window for the current hold, writes status.json, and makes a reel off the play loop (the
     mind can take a minute). A reel is queued only when the hold lets the tldl session play
     and no reel is already waiting; a window whose hold ended gets one more reel for what the
-    hold dropped, if one is due, and is closed.
+    hold dropped, if one is due, and is closed. A reel is a voice like any room's: while the
+    tldl session is muted (its own flag, `claude-tts mute --all`, or `mute --room tldl`) none is
+    made, through the hold or at the release (2026-11-29: a Mac muted with mute --all spoke a
+    release reel after `kraken --drop`).
     """
 
     def __init__(
@@ -628,8 +631,10 @@ class ReelWatch:
         directory: Path = REEL_DIR,
         mind: Callable[[str, str, str, float], str] = ask_mind,
         tick_every_s: float = TICK_EVERY_S,
+        muted: Callable[[dict], bool] = lambda raw: session_muted(REEL_SESSION, raw),
     ) -> None:
         self._log = log_fn
+        self._muted = muted
         self._read_state = read_state
         self._may_play = may_play
         self._load_config = load_config
@@ -697,9 +702,17 @@ class ReelWatch:
                 self.window = HoldWindow(since, self._dir)
             window = self.window
         spoken = ""
+        muted = self._muted(raw)
         if old is not None:
             if cfg["enabled"] and release_due(old):
-                spoken = self._make(old, cfg, raw, now, dropped_only=True)
+                if muted:
+                    self._log(
+                        f"TLDL reel not made at the release: the tldl session is muted; "
+                        f"{len(old.pending(True))} unheard stay in the rooms' voice ledgers",
+                        "INFO",
+                    )
+                else:
+                    spoken = self._make(old, cfg, raw, now, dropped_only=True)
             old.mark_released(now)
         if self._pruned_at is None or now - self._pruned_at >= PRUNE_EVERY_S:
             self._pruned_at = now
@@ -710,6 +723,7 @@ class ReelWatch:
             not spoken
             and window is not None
             and cfg["enabled"]
+            and not muted
             and due(window, cfg, now)
             and self._may_play(state, REEL_SESSION)
             and not any(str(m.get("session_id") or "") == REEL_SESSION for m in self._queued())

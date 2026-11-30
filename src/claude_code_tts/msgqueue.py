@@ -94,6 +94,11 @@ def depth() -> int:
 #   want_marks          bridge         daemon.py:prepare_message
 #   lane                bridge, opt.   play_order ("now", "background"), may_play ("now"),
 #                                      register_queued_bridge_jobs
+#   summon              summon         may_play (through a hold set before it), daemon.py:
+#                                      refuse_unallowed_summons, play_summon_sound
+#   volume              summon         daemon.py: volume.raised while the summon plays
+#   summon_sound        summon, opt.   daemon.py:play_summon_sound; absent, the daemon's config
+#                                      summon_sound decides, else "chime" (summonsound.py)
 #   pre_action          control, opt.  daemon.py:handle_control_message ("drain"); "supersede"
 #                                      is taken by Supersedes before the loop picks anything
 #   supersede_session   control, opt.  Supersedes: the session whose older messages are stale

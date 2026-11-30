@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from claude_code_tts import ledger as voice_ledger
-from claude_code_tts import msgqueue, spoken, volume
+from claude_code_tts import msgqueue, spoken, summonsound, volume
 from claude_code_tts import state as daemon_state
 from claude_code_tts.audio import _set_last_error as audio_set_last_error
 from claude_code_tts.audio import (
@@ -1332,15 +1332,47 @@ def play_chime() -> None:
                     pass
 
 
+def play_summon_sound(msg: dict, raw_config: dict, job_id: str | None) -> None:
+    """Before a summon's words, its sound (summonsound.py): a soft chime or hum, or nothing.
+
+    Called inside the summon's volume raise, so the sound is as loud as the words. It plays as the
+    summon itself (held_now judges the summon), so a hold lets it through as it lets the words, and
+    on the summon's job, so the pause hotkey during the sound stops the words too. Not replayed
+    when a cut-off summon resumes: by then the person has heard it.
+    """
+    if not msg.get("summon"):
+        return
+    name, note = summonsound.choose(msg.get("summon_sound"), raw_config.get("summon_sound"))
+    if note:
+        log(f"Summon sound: {note}; playing {name}", "WARN")
+    if name == "none":
+        return
+    path = AUDIO_TMP_DIR / f"tts_summon_{name}_{secrets.token_hex(4)}.wav"
+    try:
+        if not summonsound.write_wav(name, path):
+            return
+        log(f"Summon sound: {name}")
+        daemon_play_audio(path, job_id=job_id)
+    except OSError as e:
+        log(f"Summon sound {name} not played: {e}", "WARN")
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def speak_announcement(text: str, persona: str = "claude-prime") -> None:
     """Speak a short announcement (daemon lifecycle messages); under a hold, log it instead.
 
     A hold means silence from every path, and a scheduled upgrade restarts the daemon at any
     hour, so "Voice daemon online" through the speakers at night is exactly what the hold was
-    set to prevent. The hold itself is left as it is.
+    set to prevent. The hold itself is left as it is. A lifecycle line belongs to no room, so
+    it keeps the global mute (`claude-tts mute --all`): a Mac muted that way stays silent when
+    an upgrade restarts its daemon with no hold on.
     """
     if held(read_playback_state()):
         log(f"Held, so not spoken: {text}")
+        return
+    if load_raw_config().get("muted") is True:
+        log(f"Muted (claude-tts mute --all), so not spoken: {text}")
         return
     audio_file = AUDIO_TMP_DIR / "tts_daemon_announce.wav"
     if daemon_generate_speech(text, persona, audio_file):
@@ -2511,6 +2543,7 @@ def daemon_loop(lockpick: bool = False) -> None:
             # since marks need the whole WAV before playback starts.
             if speech_unit() == "sentence" and not want_marks:
                 with volume.raised(msg.get("volume"), log):
+                    play_summon_sound(msg, raw_config, job_id)
                     if last_speaker and last_speaker != speaker_key:
                         speaker_transition(
                             config["speaker_transition"],
@@ -2594,6 +2627,11 @@ def daemon_loop(lockpick: bool = False) -> None:
                 log(f"Paused before playback of {project}; will resume on unpause")
                 msg_file.unlink(missing_ok=True)
                 continue
+
+            # A summon opens with its sound, before the speaker line, as in the sentence path.
+            if msg.get("summon"):
+                with volume.raised(msg.get("volume"), log):
+                    play_summon_sound(msg, raw_config, job_id)
 
             # Speaker transition
             if last_speaker and last_speaker != speaker_key:

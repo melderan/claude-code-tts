@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from claude_code_tts import __version__, spoken
+from claude_code_tts import __version__, spoken, summonsound
 from claude_code_tts.config import (
     DEFAULT_VOICE,
     SHERPA_MODELS_DIR,
@@ -2117,13 +2117,14 @@ def cmd_summon(args: argparse.Namespace) -> None:
     msg_id = ledger.new_id()
     cfg.message_id = msg_id
     entry = {"id": msg_id, "event": "summon", "project": cfg.project_name, "text": text, "volume": args.volume}
+    extra = {"lane": "now", "source": SUMMON_SOURCE, "summon": True, "volume": args.volume}
+    # Without --sound the playing machine's config summon_sound decides (summonsound.py).
+    sound = getattr(args, "sound", None)
+    if sound:
+        entry["sound"] = extra["summon_sound"] = sound
     if not ledger.record(session_id, entry):
         print("Voice ledger write failed; summoning anyway", file=sys.stderr)
-    write_queue_message(
-        text,
-        cfg,
-        extra={"lane": "now", "source": SUMMON_SOURCE, "summon": True, "volume": args.volume},
-    )
+    write_queue_message(text, cfg, extra=extra)
     print(f"Summon {msg_id} queued for {session_id}, output volume at least {args.volume}")
     if args.wait <= 0:
         # Queued is not heard: exit 0 means it played, and nobody waited to learn that.
@@ -5270,6 +5271,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument(
         "--wait", type=float, default=SUMMON_DEFAULT_WAIT_S, help="Seconds to wait for the outcome; 0 queues and exits"
+    )
+    p.add_argument(
+        "--sound",
+        choices=summonsound.SOUNDS,
+        help="The sound before the words; default: config summon_sound on the playing machine, else chime",
     )
     p.set_defaults(func=cmd_summon)
 

@@ -232,6 +232,20 @@ def session_read(session_id: str) -> dict:
     return {}
 
 
+def session_muted(session_id: str, raw: dict) -> bool:
+    """A session's mute as load_config resolves it, read only: no voice card is written.
+
+    Its own flag, else the global mute, else default_muted for a session with no file. For a
+    speaker no hook gates, such as the daemon's TLDL reel, so `mute --all` silences it too.
+    """
+    flag = session_read(session_id).get("muted")
+    if flag is not None:
+        return bool(flag)
+    if raw.get("muted"):
+        return True
+    return bool(raw.get("default_muted")) and not session_file(session_id).exists()
+
+
 def session_set(session_id: str, key: str, value: object) -> None:
     """Set a key=value in a session file (creates file and dir if needed); refreshes the voice card."""
     sf = session_file(session_id)

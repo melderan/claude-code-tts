@@ -297,6 +297,47 @@ def test_disabled_makes_no_reel(tmp_path: Path) -> None:
     assert w.tick(SINCE + 600) == "" and d.queue == []
 
 
+MUTE_ALL = {"muted": True, "default_muted": True}  # what `claude-tts mute --all` writes
+
+
+def test_a_mac_muted_with_mute_all_makes_no_reel_at_the_kraken_drop_release(tmp_path: Path) -> None:
+    # 2026-11-29: mute --all, then kraken --drop; the release spoke a 13 s reel.
+    d = Daemon({"paused": True, "paused_by": "user", "paused_since": SINCE, "let_through": []}, dict(MUTE_ALL))
+    w = d.watch(tmp_path)
+    msgs = ledger_of(18, PLAYS)
+    w.note_held(d.state, msgs)
+    w.tick(SINCE + 600)
+    for m in msgs:
+        w.note_outcome(m, "dropped", "kraken")
+    d.state = {"paused": False}
+    assert w.tick(SINCE + 660) == "" and d.queue == []
+    assert any("TLDL reel not made at the release: the tldl session is muted; 18 unheard" in line for line in d.logs)
+    assert w.window is None, "the window still closes"
+
+
+def test_a_muted_tldl_session_makes_no_reel_through_the_hold(tmp_path: Path) -> None:
+    d = Daemon({"paused": True, "paused_by": "user", "paused_since": SINCE, "let_through": ["tldl"]}, dict(MUTE_ALL))
+    w = d.watch(tmp_path)
+    w.note_held(d.state, ledger_of(50, PLAYS))
+    assert w.tick(SINCE + 600) == "" and d.queue == []
+    d.config = {}  # unmute --all
+    assert w.tick(SINCE + 630) and len(d.queue) == 1
+
+
+def test_the_tldl_sessions_own_unmute_outranks_the_global_mute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_code_tts import config as config_mod
+
+    monkeypatch.setattr(config_mod, "TTS_SESSIONS_DIR", tmp_path / "sessions.d")
+    (tmp_path / "sessions.d").mkdir()
+    (tmp_path / "sessions.d" / "tldl.json").write_text(json.dumps({"muted": False}))
+    d = Daemon({"paused": True, "paused_by": "user", "paused_since": SINCE, "let_through": ["tldl"]}, dict(MUTE_ALL))
+    w = d.watch(tmp_path / "reel")
+    w.note_held(d.state, ledger_of(50, PLAYS))
+    assert w.tick(SINCE + 600) and len(d.queue) == 1
+
+
 # --- how long the files stay -----------------------------------------------------------------
 
 DAY = 86400.0

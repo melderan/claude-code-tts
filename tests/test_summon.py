@@ -299,6 +299,31 @@ def test_a_summon_plays_through_a_plain_pause_and_the_other_rooms_stay_held(home
     assert not may_play(state, ROOM, "", after), "the summoning room's ordinary speech stays held"
 
 
+def test_a_mac_muted_with_mute_all_still_queues_a_summon(home: Path) -> None:
+    # 2026-11-29: a Mac that should stay silent but still answer to a summon is
+    # `claude-tts mute --all`; a muted room's hooks queue nothing, its summon still goes.
+    from claude_code_tts import cli
+    from claude_code_tts import config as config_mod
+
+    tts = home / ".claude-tts"
+    (tts / "sessions.d").mkdir(parents=True)
+    (tts / "config.json").write_text(json.dumps({"mode": "queue"}))
+    (tts / "sessions.d" / f"{ROOM}.json").write_text(json.dumps({"muted": False}))
+    with (
+        patch.object(config_mod, "TTS_CONFIG_DIR", tts),
+        patch.object(config_mod, "TTS_CONFIG_FILE", tts / "config.json"),
+        patch.object(config_mod, "TTS_SESSIONS_DIR", tts / "sessions.d"),
+        patch.object(cli, "TTS_CONFIG_FILE", tts / "config.json"),
+        patch.object(cli, "TTS_SESSIONS_DIR", tts / "sessions.d"),
+    ):
+        cli.cmd_mute(argparse.Namespace(all=True, room=None, here=False, session=None))
+        assert config_mod.load_config(ROOM).muted  # the room's own hooks would speak nothing
+        assert _run_summon(_summon_args("JMO", "I", "need", "your", "help!"), home / "queue") == 1
+    (f,) = list((home / "queue").glob("*.json"))
+    msg = json.loads(f.read_text())
+    assert (msg["session_id"], msg["summon"], msg["text"]) == (ROOM, True, "JMO I need your help!")
+
+
 def test_summon_without_an_outcome_times_out_with_exit_1(home: Path) -> None:
     assert _run_summon(_summon_args("help", wait=0.3), home / "queue") == 1
 
@@ -426,5 +451,190 @@ def test_the_pause_hotkey_during_a_summon_stops_only_that_read(home: Path) -> No
         state = st.read_playback_state()
         assert state["paused"] is True and state["paused_by"] == "user", "the hold stays"
         assert spoken == ["JMO I need your help!"], "the room waits and the summon does not resume"
+    finally:
+        stop()
+
+
+# --- the summon's sound (JMO 2026-11-29: "a peaceful kind of chime or humm") -------------------
+
+
+@pytest.mark.parametrize(
+    ("asked", "configured", "name", "noted"),
+    [
+        (None, None, "chime", False),
+        (None, "hum", "hum", False),
+        ("none", "hum", "none", False),
+        ("hum", "none", "hum", False),
+        (" Hum ", None, "hum", False),
+        ("gong", "hum", "hum", True),
+        (None, "gong", "chime", True),
+        ("", "", "chime", False),
+    ],
+)
+def test_the_message_then_the_config_then_chime_choose_the_sound(
+    asked: object, configured: object, name: str, noted: bool
+) -> None:
+    from claude_code_tts import summonsound
+
+    got, note = summonsound.choose(asked, configured)
+    assert got == name
+    assert bool(note) == noted
+    if noted:
+        assert "gong" in note, "the note names the word that was passed over"
+
+
+@pytest.mark.parametrize("name", ["chime", "hum"])
+def test_each_sound_is_soft_ends_at_zero_and_is_a_real_wav(tmp_path: Path, name: str) -> None:
+    import wave
+
+    from claude_code_tts import summonsound
+
+    data = summonsound.samples(name)
+    assert len(data) == int(summonsound.RATE * summonsound.LENGTHS[name])
+    assert max(abs(x) for x in data) == pytest.approx(summonsound.PEAK, rel=0.02), "normalized to PEAK"
+    assert abs(data[-1]) < 1e-6, "the last sample is silence, so the player ends on no click"
+    path = tmp_path / f"{name}.wav"
+    assert summonsound.write_wav(name, path)
+    with wave.open(str(path), "rb") as w:
+        assert (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, summonsound.RATE)
+        assert w.getnframes() == len(data)
+
+
+def test_the_chime_and_the_hum_differ_and_none_writes_nothing(tmp_path: Path) -> None:
+    from claude_code_tts import summonsound
+
+    assert summonsound.samples("chime")[:2000] != summonsound.samples("hum")[:2000]
+    assert summonsound.samples("none") == []
+    assert summonsound.write_wav("none", tmp_path / "none.wav") is False
+    assert not (tmp_path / "none.wav").exists()
+
+
+@pytest.mark.parametrize("sound", [None, "hum"])
+def test_summon_sound_rides_on_the_message_and_the_ledger_only_when_asked(home: Path, sound: str | None) -> None:
+    args = _summon_args("JMO", "I", "need", "your", "help!")
+    args.sound = sound
+    _run_summon(args, home / "queue")
+    (f,) = list((home / "queue").glob("*.json"))
+    msg = json.loads(f.read_text())
+    (row,) = ledger.read(ROOM)
+    if sound is None:
+        assert "summon_sound" not in msg and "sound" not in row, "the playing machine's config decides"
+    else:
+        assert msg["summon_sound"] == row["sound"] == "hum"
+
+
+def test_sound_takes_only_a_known_name() -> None:
+    from claude_code_tts import cli
+
+    with patch.object(cli.sys, "argv", ["claude-tts", "summon", "--sound", "gong", "help"]), pytest.raises(
+        SystemExit
+    ) as e:
+        cli.main()
+    assert e.value.code == 2
+
+
+def _player_log_body(log: Path, slow: str = "") -> str:
+    """A fake player that writes each file it plays to log, sleeping 2 s on a file matching slow.
+
+    A slow file played to its end adds a "finished" line; one the daemon cut off never does.
+    """
+    slow_case = f'*{slow}*) sleep 2; echo "finished $*" >> {log} ;; ' if slow else ""
+    return f'echo "$*" >> {log}; case "$*" in {slow_case}*) sleep 0.05 ;; esac'
+
+
+def _summon_through_a_hold(*words: str, sound: str | None = None) -> None:
+    from claude_code_tts import cli
+
+    hold([])
+    time.sleep(0.05)  # sleep-ok: the summon must be queued after the hold began, by the clock
+    args = _summon_args(*words)
+    args.sound = sound
+    with (
+        patch("claude_code_tts.audio.daemon_healthy", return_value=True),
+        patch.object(cli, "get_session_id", return_value=ROOM),
+        pytest.raises(SystemExit),
+    ):
+        cli.cmd_summon(args)  # --wait 0: queued, exit 1
+
+
+def _played(log: Path) -> list[str]:
+    return log.read_text().splitlines() if log.exists() else []
+
+
+@pytest.mark.parametrize("unit", ["message", "sentence"])
+@pytest.mark.parametrize(
+    ("configured", "asked", "first"),
+    [({}, None, "tts_summon_chime_"), ({"summon_sound": "hum"}, None, "tts_summon_hum_"),
+     ({"summon_sound": "hum"}, "chime", "tts_summon_chime_")],
+)
+def test_the_sound_plays_first_through_a_hold_then_the_words(
+    home: Path, unit: str, configured: dict, asked: str | None, first: str
+) -> None:
+    from tests.test_now_lane import _run_loop
+
+    log = home / "played.log"
+    _, _, spoken, stop = _run_loop(home, _player_log_body(log), {"speech_unit": unit, **configured})
+    try:
+        _summon_through_a_hold("JMO I need your help!", sound=asked)
+        assert _wait_for(
+            lambda: any(o.get("outcome") == "played" for o in ledger.outcomes(ROOM))
+        ), "the summon never played"
+        played = _played(log)
+        assert len(played) >= 2, played
+        assert first in played[0], f"the sound did not open the summon: {played}"
+        assert all("tts_summon_" not in p for p in played[1:]), f"the sound played twice: {played}"
+        assert not list(d.AUDIO_TMP_DIR.glob("tts_summon_*.wav")), "the sound's WAV was left behind"
+        assert spoken == ["JMO I need your help!"]
+    finally:
+        stop()
+
+
+def test_summon_sound_none_plays_only_the_words(home: Path) -> None:
+    from tests.test_now_lane import _run_loop
+
+    log = home / "played.log"
+    _, _, _, stop = _run_loop(home, _player_log_body(log), {"summon_sound": "none"})
+    try:
+        _summon_through_a_hold("JMO I need your help!")
+        assert _wait_for(lambda: any(o.get("outcome") == "played" for o in ledger.outcomes(ROOM)))
+        played = _played(log)
+        assert played and all("tts_summon_" not in p for p in played), played
+    finally:
+        stop()
+
+
+def test_an_ordinary_message_plays_no_summon_sound(home: Path) -> None:
+    from claude_code_tts import msgqueue
+    from tests.test_now_lane import _run_loop
+
+    log = home / "played.log"
+    _, _, spoken, stop = _run_loop(home, _player_log_body(log))
+    try:
+        msgqueue.write_message({"session_id": "alice--claude--a", "project": "a", "text": "plain words"})
+        assert _wait_for(lambda: spoken == ["plain words"] and len(_played(log)) >= 1)
+        assert loop_passes.wait_passes(3), "the loop stopped passing"
+        assert all("tts_summon_" not in p for p in _played(log)), _played(log)
+    finally:
+        stop()
+
+
+def test_the_pause_hotkey_during_the_sound_stops_the_words_too(home: Path) -> None:
+    """The person who silences the chime has heard the call; the words must not follow it."""
+    from tests.test_now_lane import _pause_hotkey, _run_loop
+
+    log = home / "played.log"
+    _, _, _, stop = _run_loop(home, _player_log_body(log, slow="tts_summon_"))
+    try:
+        _summon_through_a_hold("JMO I need your help!")
+        assert _wait_for(lambda: any("tts_summon_" in p for p in _played(log))), "the sound never started"
+        _pause_hotkey()
+        assert _wait_for(
+            lambda: any(o.get("outcome") == "cancelled" for o in ledger.outcomes(ROOM))
+        ), "the hotkey did not stop the summon"
+        assert loop_passes.wait_passes(3), "the loop stopped passing"
+        assert all("summoner" not in p for p in _played(log)), f"the words played after the hotkey: {_played(log)}"
+        assert not any(p.startswith("finished") for p in _played(log)), "the hotkey did not cut the sound off"
+        state = st.read_playback_state()
+        assert state["paused"] is True and state["paused_by"] == "user", "the hold stays"
     finally:
         stop()
