@@ -489,3 +489,35 @@ class TestRecordingSavedAt:
         assert recording_saved_at(p) == 1_700_000_000.0
         assert recording_saved_at(tmp_path / "gone.wav") == 0.0
 
+
+class TestAnalyzedTimestamp:
+    """A recording that has left Handy's history still gets its own time, never 0."""
+
+    def test_no_history_row_takes_the_names_epoch(self, tmp_path, monkeypatch):
+        from claude_code_tts import handy as handy_mod
+
+        monkeypatch.setattr(handy_mod, "HANDY_HISTORY_DB", tmp_path / "no-history.db")
+        wav = tmp_path / "handy-1790976116.wav"
+        make_sine_wav(wav, duration=0.5)
+        result = handy_mod.analyze_recording(wav)
+        assert result is not None
+        assert result.timestamp == 1790976116
+
+    def test_a_history_row_still_wins(self, tmp_path, monkeypatch):
+        from claude_code_tts import handy as handy_mod
+
+        db = tmp_path / "history.db"
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE transcription_history (file_name TEXT, timestamp INTEGER, transcription_text TEXT)"
+        )
+        conn.execute("INSERT INTO transcription_history VALUES ('handy-1790976116.wav', 1790976110, 'hi')")
+        conn.commit()
+        conn.close()
+        monkeypatch.setattr(handy_mod, "HANDY_HISTORY_DB", db)
+        wav = tmp_path / "handy-1790976116.wav"
+        make_sine_wav(wav, duration=0.5)
+        result = handy_mod.analyze_recording(wav)
+        assert result is not None
+        assert (result.timestamp, result.transcript) == (1790976110, "hi")
+

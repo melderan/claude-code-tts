@@ -648,7 +648,9 @@ def analyze_recording(wav_path: Path) -> AnalysisResult | None:
     """
     file_name = wav_path.name
     transcript = get_handy_transcript(file_name) or ""
-    timestamp = get_handy_timestamp(file_name)
+    # Handy keeps only its newest rows (50 on one Mac), so an older recording has no history row;
+    # its name still carries the second it was saved. Through 9.96.0 such a row was stored at 0.
+    timestamp = get_handy_timestamp(file_name) or int(recording_saved_at(wav_path))
 
     try:
         features = analyze_wav(wav_path, transcript)
