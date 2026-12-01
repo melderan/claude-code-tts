@@ -1918,7 +1918,8 @@ def _bridge_room_voice(room: str, on: bool | None) -> dict | None:
 
     if on is None:
         return roomvoice.room_voice(room, daemon_up=True)
-    return roomvoice.set_room_voice(room, on, daemon_up=True)
+    source = daemon_state.pause_source("bridge POST /voice", process=False)
+    return roomvoice.set_room_voice(room, on, daemon_up=True, source=source)
 
 
 def daemon_loop(lockpick: bool = False) -> None:

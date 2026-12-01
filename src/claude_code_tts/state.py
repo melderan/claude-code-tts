@@ -639,6 +639,25 @@ def describe_pause_source(src: object) -> str:
     return ", ".join(parts)
 
 
+def describe_mute_source(src: object, now: float | None = None) -> str:
+    """The words for a session's muted_from: "claude-tts mute, pid 42 under bash, on mac, since 11:40:09Z 12-01 (6h12m ago)".
+
+    The writer as describe_pause_source names it, then the time with its date and age: a mute
+    can stand for days, where a pause is minutes old. "" for no record (a mute older than 9.97.0).
+    """
+    if not isinstance(src, dict) or not src.get("what"):
+        return ""
+    words = describe_pause_source({k: v for k, v in src.items() if k != "at"})
+    at = src.get("at")
+    if isinstance(at, (int, float)) and not isinstance(at, bool):
+        age = max(0, int((time.time() if now is None else now) - at))
+        days, rest = divmod(age, 86400)
+        hours, rest = divmod(rest, 3600)
+        ago = f"{days}d{hours}h" if days else f"{hours}h{rest // 60}m" if hours else f"{rest // 60}m{rest % 60}s"
+        words += ", since " + time.strftime("%H:%M:%SZ %m-%d", time.gmtime(at)) + f" ({ago} ago)"
+    return words
+
+
 def set_paused(paused: bool, by: str = "user", source: dict | None = None) -> dict:
     """Hold or release the whole queue, the way the pause hotkey does.
 

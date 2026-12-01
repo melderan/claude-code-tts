@@ -137,6 +137,75 @@ class TestReadBack:
         }
 
 
+def stored(home, sid: str) -> dict:
+    return json.loads((home["sessions"] / f"{sid}.json").read_text())
+
+
+class TestWhoMuted:
+    """2026-12-01: a bare `claude-tts mute` at 11:40Z kept a room silent until 17:51Z, and
+    nothing said who had muted it or when. A mute now keeps its writer, and every read names it."""
+
+    def test_the_12_01_case_a_bare_mute_is_named_with_its_time(self, home, monkeypatch, capsys):
+        monkeypatch.setattr("claude_code_tts.cli.get_session_id", lambda **k: NOTES)
+        monkeypatch.setenv("CLAUDE_TTS_SESSION", NOTES)
+        main(["mute"])
+        record = stored(home, NOTES)["muted_from"]
+        assert record["what"] == "claude-tts mute" and record["session"] == NOTES and record["at"] > 0
+        view = roomvoice.room_voice("notes", daemon_up=True)
+        assert view is not None
+        (row,) = [s for s in view["sessions"] if s["session"] == NOTES]
+        assert row["muted_since"] == record["at"] and row["muted_by"].startswith("claude-tts mute, pid ")
+        assert "since " in row["muted_by"] and f"session {NOTES}" in row["muted_by"]
+        assert view["reasons"][0]["detail"].startswith(f"switched off ({NOTES} muted by claude-tts mute, pid ")
+        capsys.readouterr()
+        main(["voice", "--room", "notes"])
+        assert f"Room notes: off (muted: {NOTES} by claude-tts mute, pid " in capsys.readouterr().out
+
+    def test_a_second_mute_keeps_the_first_writer(self, home):
+        roomvoice.set_room_voice("notes", False, source={"what": "claude-tts voice off", "at": 100.0})
+        roomvoice.set_room_voice("notes", False, source={"what": "bridge POST /voice", "at": 200.0})
+        assert stored(home, NOTES)["muted_from"] == {"what": "claude-tts voice off", "at": 100.0}
+
+    def test_every_unmute_drops_the_record(self, home, monkeypatch):
+        monkeypatch.setattr("claude_code_tts.cli.get_session_id", lambda **k: NOTES)
+        main(["mute", "--room", "notes"])
+        assert stored(home, NOTES_FOLDER)["muted_from"]["what"] == "claude-tts mute --room notes"
+        main(["voice", "on", "--room", "notes"])
+        assert "muted_from" not in stored(home, NOTES) and "muted_from" not in stored(home, NOTES_FOLDER)
+        main(["mute"])
+        main(["unmute"])
+        assert stored(home, NOTES) == {"muted": False}
+        main(["mute", "--all"])
+        assert {stored(home, s)["muted_from"]["what"] for s in (NOTES, NOTES_FOLDER, TTS)} == {"claude-tts mute --all"}
+        main(["unmute", "--all"])
+        assert all(stored(home, s) == {} for s in (NOTES, NOTES_FOLDER, TTS))
+
+    def test_the_bridge_names_itself(self, home):
+        from claude_code_tts.daemon import _bridge_room_voice
+
+        view = _bridge_room_voice("notes", False)
+        assert view is not None and all(s["muted_by"].startswith("bridge POST /voice, on ") for s in view["sessions"])
+        assert "pid" not in stored(home, NOTES)["muted_from"], "the bridge is the daemon; its pid names nothing"
+
+    def test_a_mute_from_before_the_record_reads_as_it_did(self, home):
+        (home["sessions"] / f"{NOTES}.json").write_text(json.dumps({"muted": True}))
+        view = roomvoice.room_voice("notes", daemon_up=True)
+        assert view is not None and view["reasons"][0]["detail"] == f"switched off ({NOTES} muted)"
+        assert {"session": NOTES, "muted": True} in view["sessions"]
+        assert roomvoice.describe(view) == "Room notes: off"
+
+
+def test_describe_mute_source_gives_the_date_and_the_age():
+    at = 1796125209.0  # 2026-12-01T11:40:09Z
+    src = {"what": "claude-tts mute", "pid": 42, "parents": ["bash", "claude"], "host": "box", "session": "s", "at": at}
+    assert st.describe_mute_source(src, now=at + 6 * 3600 + 12 * 60) == (
+        "claude-tts mute, pid 42 under bash < claude, on box, session s, since 11:40:09Z 12-01 (6h12m ago)"
+    )
+    assert st.describe_mute_source(src, now=at + 3 * 86400 + 7200).endswith("(3d2h ago)")
+    assert st.describe_mute_source(src, now=at + 75).endswith("(1m15s ago)")
+    assert st.describe_mute_source({"at": at}) == "" and st.describe_mute_source(None) == ""
+
+
 def test_room_of_names_the_room_a_session_is_reached_by():
     assert roomvoice.room_of(TTS) == "tts"
     assert roomvoice.room_of(NOTES) == "notes"

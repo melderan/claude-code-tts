@@ -345,6 +345,23 @@ POST /voice {"room": "notes", "on": true}
   every voice), `recording` (a recording holds every voice), `held` (a person's hold that does
   not let this room through, which only happens when the room was unmuted some other way, such
   as `/tts-unmute` in the room itself), `daemon` (never from the bridge, which is the daemon).
+- A muted session says who muted it and when (9.97.0): `muted_by`, the writer in words
+  ("claude-tts mute, pid 42 under bash < claude, on mac, session alice--claude--notes, since
+  11:40:09Z 12-01 (6h12m ago)"), and `muted_since`, the epoch seconds. The `muted` reason's
+  `detail` carries the same words. A later mute over a muted session keeps the first writer, an
+  unmute drops both, and a mute written before 9.97.0 has neither key. A mute from this route
+  names itself `bridge POST /voice`.
+
+```json
+GET /voice?room=notes
+{"room": "notes", "on": false, "audible": false,
+ "reasons": [{"reason": "muted", "detail": "switched off (alice--claude--notes muted by claude-tts mute, pid 42 under bash < claude, on mac, session alice--claude--notes, since 11:40:09Z 12-01 (6h12m ago))"}],
+ "sessions": [{"session": "-Users-alice-code-notes", "muted": false},
+              {"session": "alice--claude--notes", "muted": true,
+               "muted_by": "claude-tts mute, pid 42 under bash < claude, on mac, session alice--claude--notes, since 11:40:09Z 12-01 (6h12m ago)",
+               "muted_since": 1796125209.0}]}
+```
+
 - A room with no session file here answers `404`; a missing or malformed `room`, or an `on`
   that is not a boolean, `400`; a daemon without the switch (older than 9.90.0) `501` or `404`.
 - `GET /voice` is a polled read: an answered one is not logged. A change is logged as

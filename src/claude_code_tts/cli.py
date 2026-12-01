@@ -29,6 +29,7 @@ from claude_code_tts.config import (
     TTS_SESSIONS_DIR,
     VOICES_DIR,
     TTSConfig,
+    apply_mute,
     atomic_write_json,
     debug,
     load_config,
@@ -38,6 +39,7 @@ from claude_code_tts.config import (
     session_file,
     session_read,
     session_set,
+    set_session_muted,
 )
 from claude_code_tts.config import hf_cache_dir as _hf_cache_dir
 from claude_code_tts.config import hf_model_cached as _hf_model_cached
@@ -253,8 +255,9 @@ def _set_room_muted(room: str, muted: bool) -> None:
     Prints each session, then whether the room is heard; exit 1 when no session is the room's.
     """
     from claude_code_tts.roomvoice import describe, set_room_voice
+    from claude_code_tts.state import pause_source
 
-    view = set_room_voice(room, not muted)
+    view = set_room_voice(room, not muted, source=pause_source(f"claude-tts {'mute' if muted else 'unmute'} --room {room}"))
     if view is None:
         _no_such_room(room)
         return
@@ -270,9 +273,13 @@ def cmd_voice(args: argparse.Namespace) -> None:
     Exit 0 when shown or set, 1 when no session is the room's. With no --room, this session's room.
     """
     from claude_code_tts.roomvoice import describe, room_of, room_voice, set_room_voice
+    from claude_code_tts.state import pause_source
 
     room = args.room or room_of(get_session_id())
-    view = room_voice(room) if args.action == "show" else set_room_voice(room, args.action == "on")
+    if args.action == "show":
+        view = room_voice(room)
+    else:
+        view = set_room_voice(room, args.action == "on", source=pause_source(f"claude-tts voice {args.action}"))
     if view is None:
         _no_such_room(room)
         return
@@ -306,13 +313,15 @@ def cmd_mute(args: argparse.Namespace) -> None:
         config["muted"] = True
         save_raw_config(config)
 
+        from claude_code_tts.state import pause_source
+
+        source = pause_source("claude-tts mute --all")
         count = 0
         if TTS_SESSIONS_DIR.is_dir():
             for sf in TTS_SESSIONS_DIR.glob("*.json"):
                 try:
                     data = json.loads(sf.read_text())
-                    data["muted"] = True
-                    atomic_write_json(sf, data)
+                    atomic_write_json(sf, apply_mute(data, True, source))
                     count += 1
                 except (json.JSONDecodeError, OSError):
                     pass
@@ -324,8 +333,10 @@ def cmd_mute(args: argparse.Namespace) -> None:
         print("Use /tts-unmute to restore voice for a specific session.")
         return
 
+    from claude_code_tts.state import pause_source
+
     sid = get_session_id(for_write=True)
-    session_set(sid, "muted", True)
+    set_session_muted(sid, True, pause_source("claude-tts mute"))
     print(f"Session muted: {sid}")
     print("")
     print("This session will no longer speak.")
@@ -362,6 +373,7 @@ def cmd_unmute(args: argparse.Namespace) -> None:
                     data = json.loads(sf.read_text())
                     if "muted" in data:
                         del data["muted"]
+                        data.pop("muted_from", None)
                         atomic_write_json(sf, data)
                         count += 1
                 except (json.JSONDecodeError, OSError):
@@ -373,7 +385,7 @@ def cmd_unmute(args: argparse.Namespace) -> None:
         return
 
     sid = get_session_id(for_write=True)
-    session_set(sid, "muted", False)
+    set_session_muted(sid, False)
     print(f"Session unmuted: {sid}")
     print("")
     print("This session will now speak.")

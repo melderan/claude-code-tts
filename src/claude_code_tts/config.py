@@ -255,6 +255,30 @@ def session_set(session_id: str, key: str, value: object) -> None:
     load_config(session_id)  # writes the card from the new state
 
 
+def set_session_muted(session_id: str, muted: bool, source: dict | None = None) -> None:
+    """Mute or unmute one session; a mute keeps who set it and when (`muted_from`), an unmute drops it.
+
+    2026-12-01: a bare `claude-tts mute` at 11:40Z kept a room silent until JMO asked at
+    17:51Z, and nothing said who had muted it or when. source is state.pause_source()
+    (the command, pid, the processes above it, host, session, time), written in the same file
+    write as the flag so the two never disagree. A mute over a session already muted keeps the
+    first writer, so "since" is when the session went silent; an unmute removes the record.
+    """
+    atomic_write_json(session_file(session_id), apply_mute(session_read(session_id), muted, source))
+    load_config(session_id)  # writes the card from the new state
+
+
+def apply_mute(data: dict, muted: bool, source: dict | None = None) -> dict:
+    """A session file's data with the mute set as set_session_muted sets it; data is changed and returned."""
+    already = data.get("muted") is True and isinstance(data.get("muted_from"), dict)
+    data["muted"] = muted
+    if not muted:
+        data.pop("muted_from", None)
+    elif source and not already:
+        data["muted_from"] = source
+    return data
+
+
 def session_del(session_id: str, key: str) -> None:
     """Delete a key from a session file. No-op if file/key missing."""
     sf = session_file(session_id)

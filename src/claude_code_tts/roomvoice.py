@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from claude_code_tts import config as config_mod
 from claude_code_tts.state import (
+    describe_mute_source,
     heartbeat_fresh,
     in_meeting,
     lets_through,
@@ -75,10 +76,14 @@ def room_voice(room: str, *, daemon_up: bool | None = None) -> dict | None:
         return None
     raw = config_mod.load_raw_config()
     muted = [s for s in sessions if _muted(s, raw)]
+    # Who muted each session and when (9.97.0), so a forgotten mute is found by its writer.
+    origin = {s: config_mod.session_read(s).get("muted_from") for s in muted}
+    by = {s: describe_mute_source(origin[s]) for s in muted}
     state = read_playback_state()
     reasons: list[dict] = []
     if muted:
-        reasons.append({"reason": "muted", "detail": f"switched off ({', '.join(muted)} muted)"})
+        each = [f"{s} muted" + (f" by {by[s]}" if by[s] else "") for s in muted]
+        reasons.append({"reason": "muted", "detail": f"switched off ({'; '.join(each)})"})
     if in_meeting(state):
         apps = ", ".join(str(a) for a in state["meeting"].get("apps") or [])
         reasons.append({"reason": "meeting", "detail": f"a call holds every voice ({apps})"})
@@ -96,22 +101,35 @@ def room_voice(room: str, *, daemon_up: bool | None = None) -> dict | None:
         "on": not muted,
         "audible": not reasons,
         "reasons": reasons,
-        "sessions": [{"session": s, "muted": s in muted} for s in sessions],
+        "sessions": [_session_view(s, s in muted, origin.get(s), by.get(s, "")) for s in sessions],
     }
 
 
-def set_room_voice(room: str, on: bool, *, daemon_up: bool | None = None) -> dict | None:
+def _session_view(session_id: str, muted: bool, origin: object, by: str) -> dict:
+    """One session of the room: muted, and for a mute that says who set it, muted_by and muted_since."""
+    view: dict = {"session": session_id, "muted": muted}
+    if muted and by:
+        at = origin.get("at") if isinstance(origin, dict) else None
+        view["muted_by"] = by
+        view["muted_since"] = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+    return view
+
+
+def set_room_voice(
+    room: str, on: bool, *, daemon_up: bool | None = None, source: dict | None = None
+) -> dict | None:
     """Turn the room on or off; the room's voice afterwards, or None when no session is the room's.
 
     On: every session of the room unmuted, and under a person's hold the room let through.
     Off: every session muted, and every entry of the hold's list that lets the room through
-    removed. A hold is never started or ended here.
+    removed. A hold is never started or ended here. source (state.pause_source()) is who turned
+    the room off, kept with each session's mute as muted_from.
     """
     sessions = room_sessions(room)
     if not sessions:
         return None
     for sid in sessions:
-        config_mod.session_set(sid, "muted", not on)
+        config_mod.set_session_muted(sid, not on, source)
     state = read_playback_state()
     if state.get("paused") and state.get("paused_by") == "user":
         listed = [str(r) for r in state.get("let_through") or []]
@@ -127,6 +145,10 @@ def set_room_voice(room: str, on: bool, *, daemon_up: bool | None = None) -> dic
 def describe(view: dict) -> str:
     """One line for a person: "Room tts: on, heard" or "Room tts: on, not heard: <why>; <why>"."""
     head = f"Room {view['room']}: {'on' if view['on'] else 'off'}"
+    # An off room says who switched it off and since when, where the mute recorded it (9.97.0).
+    by = [f"{s['session']} by {s['muted_by']}" for s in view["sessions"] if s.get("muted_by")]
+    if by:
+        head += f" (muted: {'; '.join(by)})"
     others = [r["detail"] for r in view["reasons"] if r["reason"] != "muted"]
     if view["audible"]:
         return f"{head}, heard"
