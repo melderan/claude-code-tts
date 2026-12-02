@@ -195,6 +195,46 @@ class TestWhoMuted:
         assert roomvoice.describe(view) == "Room notes: off"
 
 
+class TestOneBit:
+    """JMO, 2026-12-02: "I was hoping that the toggle box in HEAR is just a graphical toggle for the
+    same thing you are doing." Under a person's hold, a room on the let-through list is never muted."""
+
+    def test_the_12_02_case_hold_let_over_a_muted_room_turns_it_on(self, home, monkeypatch, capsys):
+        monkeypatch.setattr("claude_code_tts.cli.get_session_id", lambda **k: TTS)
+        roomvoice.set_room_voice("notes", False)
+        hold([TTS])
+        main(["hold", "--let", "notes"])
+        assert muted(home, NOTES) is False and muted(home, NOTES_FOLDER) is False
+        view = roomvoice.room_voice("notes", daemon_up=True)
+        assert view is not None and view["audible"], view["reasons"]
+        assert "Voice turned on (let through, it was muted): notes" in capsys.readouterr().out
+
+    def test_voice_on_for_passes_over_a_room_that_is_on_or_has_no_switch(self, home):
+        roomvoice.set_room_voice("notes", False)
+        assert roomvoice.voice_on_for(["notes", TTS, "tldl", "notes"]) == ["notes"]
+        assert muted(home, TTS) is None, "a room already on is not written"
+
+    def test_a_bare_mute_takes_the_room_off_the_list(self, home, monkeypatch, capsys):
+        monkeypatch.setattr("claude_code_tts.cli.get_session_id", lambda **k: NOTES)
+        hold([TTS, "notes", NOTES])
+        main(["mute"])
+        assert read_playback_state()["let_through"] == [TTS], "both entries naming the room go, the hold stays"
+        assert read_playback_state()["paused"] is True
+        assert "Taken off the hold's let-through list: notes, alice--claude--notes" in capsys.readouterr().out
+
+    def test_a_bare_mute_with_no_hold_writes_no_list(self, home, monkeypatch):
+        monkeypatch.setattr("claude_code_tts.cli.get_session_id", lambda **k: NOTES)
+        main(["mute"])
+        assert "let_through" not in read_playback_state() and not read_playback_state().get("paused")
+
+    def test_mute_all_empties_the_list_and_keeps_the_hold(self, home, capsys):
+        hold([TTS, "notes", "tldl"])
+        main(["mute", "--all"])
+        state = read_playback_state()
+        assert state["paused"] is True and not state.get("let_through"), "an empty list is stored as no key"
+        assert "Taken off the hold's let-through list: " + f"{TTS}, notes, tldl" in capsys.readouterr().out
+
+
 def test_describe_mute_source_gives_the_date_and_the_age():
     at = 1796125209.0  # 2026-12-01T11:40:09Z
     src = {"what": "claude-tts mute", "pid": 42, "parents": ["bash", "claude"], "host": "box", "session": "s", "at": at}

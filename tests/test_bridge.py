@@ -943,6 +943,43 @@ def voice_server(tts_home: Path):
     b.stop()
 
 
+@pytest.fixture
+def held_voice_server(tts_home: Path):
+    """A held bridge with a room switch: hear's box (POST /pause let) and /voice on one daemon."""
+    rooms: dict[str, bool] = {"jmo": False, "tts": True}
+    fake = FakeHoldState()
+    logs: list[str] = []
+
+    def room_voice(room: str, on: bool | None) -> dict | None:
+        if room not in rooms:
+            return None
+        if on is not None:
+            rooms[room] = on
+        return {"room": room, "on": rooms[room], "audible": rooms[room], "reasons": [], "sessions": []}
+
+    b = Bridge(log_fn=logs.append, read_playback_state=fake.read, clear_current_message=fake.clear,
+               set_paused=fake.set_paused, set_let_through=fake.set_let_through, room_voice=room_voice)
+    assert b.start({"bind": "127.0.0.1", "port": 0, "allowed_origins": ["https://ok.example"]})
+    b.rooms = rooms  # type: ignore[attr-defined]
+    b.logs = logs  # type: ignore[attr-defined]
+    yield b
+    b.stop()
+
+
+def test_pause_let_turns_on_the_voice_of_a_muted_room(held_voice_server: Bridge) -> None:
+    """JMO, 2026-12-02: hear's box let a room through while a session mute kept it silent."""
+    status, body, _ = call(held_voice_server, "POST", "/pause", {"let": ["jmo", "tts", "browser"]})
+    assert status == 200 and body["let_through"] == ["jmo", "tts", "browser"]
+    assert body["voice_on"] == ["jmo"], "only the muted room; a name with no switch is passed over"
+    assert held_voice_server.rooms == {"jmo": True, "tts": True}  # type: ignore[attr-defined]
+    assert any("Bridge turned on the voice of jmo" in ln for ln in held_voice_server.logs)  # type: ignore[attr-defined]
+    held_voice_server.rooms["jmo"] = False  # type: ignore[attr-defined]  # muted again by some other hand
+    status, body, _ = call(held_voice_server, "POST", "/pause", {"let": ["jmo", "tts", "browser"]})
+    assert body["changed"] is True and body["voice_on"] == ["jmo"], "the same list resent fixes a muted room"
+    status, body, _ = call(held_voice_server, "POST", "/pause", {"let": []})
+    assert body["voice_on"] == [] and held_voice_server.rooms["jmo"] is True, "leaving the list never mutes"  # type: ignore[attr-defined]
+
+
 def test_voice_reads_and_sets_the_one_switch(voice_server: Bridge) -> None:
     status, body, _ = call(voice_server, "GET", "/voice?room=jmo")
     assert status == 200 and body["on"] is False

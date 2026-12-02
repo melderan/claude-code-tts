@@ -326,18 +326,32 @@ def cmd_mute(args: argparse.Namespace) -> None:
                 except (json.JSONDecodeError, OSError):
                     pass
 
+        # Every room is muted, so a person's hold lets nobody through (roomvoice.py, 9.98.0).
+        from claude_code_tts.state import read_playback_state, write_playback_state
+
+        held = read_playback_state()
+        by_person = held.get("paused") and held.get("paused_by") == "user"
+        listed = list(held.get("let_through") or []) if by_person else []
+        if listed:
+            write_playback_state(let_through=[])
         print(f"All sessions muted ({count} session files + global default).")
+        if listed:
+            print(f"Taken off the hold's let-through list: {', '.join(str(r) for r in listed)}")
         print("")
         print("Every Claude session is now silent.")
         print("")
         print("Use /tts-unmute to restore voice for a specific session.")
         return
 
+    from claude_code_tts.roomvoice import take_off_the_list
     from claude_code_tts.state import pause_source
 
     sid = get_session_id(for_write=True)
     set_session_muted(sid, True, pause_source("claude-tts mute"))
+    gone = take_off_the_list([sid])  # a muted room is never on the let-through list (9.98.0)
     print(f"Session muted: {sid}")
+    if gone:
+        print(f"Taken off the hold's let-through list: {', '.join(gone)}")
     print("")
     print("This session will no longer speak.")
     print("Other Claude sessions are unaffected.")
@@ -2084,6 +2098,13 @@ def cmd_hold(args: argparse.Namespace) -> None:
     dropped = [r for r in (was or []) if r not in letting]
     if dropped:
         print(f"No longer let through: {', '.join(dropped)}")
+    if rooms:
+        # A room let through is heard: its voice switch goes on too (roomvoice.py, 9.98.0).
+        from claude_code_tts.roomvoice import voice_on_for
+
+        turned = voice_on_for(rooms)
+        if turned:
+            print(f"Voice turned on (let through, it was muted): {', '.join(turned)}")
     if state.get("mic_held"):
         print("A recording is in progress; the rooms let through wait for it to end")
 

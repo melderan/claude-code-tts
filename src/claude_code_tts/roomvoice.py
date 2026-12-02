@@ -136,10 +136,49 @@ def set_room_voice(
         if on and not any(lets_through(s, listed) for s in sessions):
             write_playback_state(let_through=listed + [room])
         elif not on:
-            kept = [e for e in listed if not any(lets_through(s, [e]) for s in sessions)]
-            if kept != listed:
-                write_playback_state(let_through=kept)
+            take_off_the_list(sessions)
     return room_voice(room, daemon_up=daemon_up)
+
+
+# One bit (JMO, 2026-12-02: "I was hoping that the toggle box in HEAR is just a graphical toggle
+# for the same thing you are doing"). hear's box writes the hold's let-through list (POST /pause
+# let); `claude-tts mute` writes the session mute. On 12-02 the box let a room through while a
+# session mute kept it silent. The rule both ways keep: under a person's hold, a room on the
+# let-through list is never muted. Letting a room through turns its voice on, and a mute takes
+# the room off the list. A room off the list and unmuted is held, as before: its replies are
+# kept for the reel, not dropped.
+
+
+def voice_on_for(rooms: list[str], *, daemon_up: bool | None = None) -> list[str]:
+    """Turn on the voice of each room let through whose voice is off; the rooms turned on.
+
+    For the writers of the let-through list (the bridge's POST /pause let, `claude-tts hold
+    --let|--me`), so a room let through is heard. A name with no session here (the reel's
+    `tldl` before it first speaks, a browser label) has no switch and is passed over.
+    """
+    turned = []
+    for room in dict.fromkeys(rooms):
+        view = room_voice(room, daemon_up=daemon_up)
+        if view is not None and not view["on"]:
+            set_room_voice(room, True, daemon_up=daemon_up)
+            turned.append(room)
+    return turned
+
+
+def take_off_the_list(session_ids: list[str]) -> list[str]:
+    """Under a person's hold, remove every let-through entry that lets one of these sessions through.
+
+    For every mute: a muted room on the list is the 12-02 case, a box that says heard over a
+    silent room. Returns the entries removed; no hold, or nothing on the list for them, is [].
+    """
+    state = read_playback_state()
+    if not (state.get("paused") and state.get("paused_by") == "user"):
+        return []
+    listed = [str(r) for r in state.get("let_through") or []]
+    gone = [e for e in listed if any(lets_through(s, [e]) for s in session_ids)]
+    if gone:
+        write_playback_state(let_through=[e for e in listed if e not in gone])
+    return gone
 
 
 def describe(view: dict) -> str:

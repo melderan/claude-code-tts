@@ -272,7 +272,14 @@ toggles it. `{"let": ["tts", "jmo"]}` holds everyone and lets those rooms play; 
 list, so send the whole list each time (up to 32 entries of `[A-Za-z0-9_.-]`). `{"paused": false}`
 releases everyone, list included (the kraken); `let` with `paused: false` is `400`. Anything else
 in `paused`: `400`. The response is the `GET` shape plus `changed`,
-false when the hold already matched. While a click plays through a person's hold, `{}` and
+false when the hold already matched. A room let through is heard (9.98.0): each room in `let`
+whose voice switch (`/voice`, below) is off is turned on, every room named and not only the new
+ones. The reply's `voice_on` lists the rooms turned on, logged as `Bridge turned on the voice of
+<rooms>: let through, it was muted`, and that counts as `changed`. A name with no session here
+has no switch and is passed over. Leaving the list never mutes: a room not let through is held,
+and its replies are kept for the reel. In the other direction, every mute takes the room off the
+list. So under a person's hold a room on the list is never muted, and a page's let-through box
+and `claude-tts mute` are one bit. While a click plays through a person's hold, `{}` and
 `{"paused": true}` stop that read instead and leave the hold: `changed` is false and
 `stopped_read` names the read's job id (9.60.0). Only the flag is written: the play loop polls it every
 50 ms and stops the player itself, rewinding a little so nothing is lost on resume, exactly as

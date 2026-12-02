@@ -825,6 +825,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         before = self.server.read_playback_state()
         want = body.get("paused")
         let = body.get("let")
+        voice_on: list[str] = []
         read = click_read_through_hold(before)
         if read and let is None and (want is None or want is True):
             stop_read(read)
@@ -859,6 +860,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             )
             if changed:
                 self.server.log_fn(f"Bridge held the queue, letting {', '.join(rooms) or 'nobody'} through")
+            # A room let through is heard: its voice switch goes on too (roomvoice.py, 9.98.0;
+            # JMO 12-02, hear's box and `claude-tts mute` are one bit). Every room named, not
+            # only the new ones, so a page resending its list over a muted room fixes it.
+            voice_on = self._voice_on(rooms)
+            if voice_on:
+                changed = True
+                self.server.log_fn(f"Bridge turned on the voice of {', '.join(voice_on)}: let through, it was muted")
+                after = self.server.read_playback_state()
         else:
             changed = bool(before.get("paused", False)) != want
             if changed:
@@ -868,7 +877,21 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 after = before
         view = pause_view(after, self.server.mic_hold_max_s())
         view["changed"] = changed
+        if let is not None:
+            view["voice_on"] = voice_on
         self._send_json(200, view)
+
+    def _voice_on(self, rooms: list[str]) -> list[str]:
+        """Turn on the voice of each room in a let list whose voice is off, through the room voice switch."""
+        if self.server.room_voice is None:
+            return []
+        turned = []
+        for room in rooms:
+            view = self.server.room_voice(room, None)
+            if view is not None and not view["on"]:
+                self.server.room_voice(room, True)
+                turned.append(room)
+        return turned
 
 
 def pause_view(
