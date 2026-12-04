@@ -2113,6 +2113,82 @@ def cmd_hold(args: argparse.Namespace) -> None:
         print("A recording is in progress; the rooms let through wait for it to end")
 
 
+RENDER_DEFAULT_WAIT_S = 120.0
+RENDER_MAX_BYTES = 1_000_000  # a write-up, not a book: about 25 minutes of speech at 1.0
+
+
+def cmd_render(args: argparse.Namespace) -> None:
+    """This room's words from a file as an audio clip the daemon makes and never plays (render.py).
+
+    Prints the clip's path and exits 0 once it is made; 1 when it failed, was dropped, the
+    daemon is not running or the wait ran out (the job stays queued); 2 for usage. `--done ID`
+    deletes a used clip: 0 deleted, 1 nothing there.
+    """
+    from claude_code_tts import ledger, render
+    from claude_code_tts.audio import daemon_healthy, queue_message_fields
+    from claude_code_tts.filter import filter_text
+
+    session_id = get_session_id(for_write=True)
+    if args.done:
+        if not render.valid_id(args.done):
+            print(f"Not a render id: {args.done!r} (letters, digits, . _ -; 1-128)", file=sys.stderr)
+            sys.exit(2)
+        gone = render.done(session_id, args.done)
+        if not gone:
+            print(f"No clip {args.done} for {session_id}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Deleted {', '.join(p.name for p in gone)}")
+        return
+    if not args.from_file or not args.id:
+        print("Usage: claude-tts render --from-file PATH --id ID [--wait N], or --done ID", file=sys.stderr)
+        sys.exit(2)
+    if not render.valid_id(args.id):
+        print(f"Not a render id: {args.id!r} (letters, digits, . _ -; 1-128, no leading dot)", file=sys.stderr)
+        sys.exit(2)
+    src = Path(args.from_file).expanduser()
+    try:
+        if src.stat().st_size > RENDER_MAX_BYTES:
+            print(f"{src} is over {RENDER_MAX_BYTES} bytes; render a shorter text", file=sys.stderr)
+            sys.exit(2)
+        raw = src.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"Cannot read {src}: {e}", file=sys.stderr)
+        sys.exit(2)
+    text = filter_text(raw)
+    if not text.strip():
+        print(f"Nothing to say: {src} has no speakable text after the filter", file=sys.stderr)
+        sys.exit(1)
+    if not daemon_healthy():
+        print("The daemon is not running, so nothing renders: claude-tts daemon start, then render again",
+              file=sys.stderr)
+        sys.exit(1)
+    cfg = load_config(session_id)
+    ledger_id = ledger.new_id()
+    if not ledger.record(session_id, {"id": ledger_id, "event": "render", "render_id": args.id,
+                                      "project": cfg.project_name, "text": raw, "spoken_chars": len(text)}):
+        print("Voice ledger write failed; rendering anyway", file=sys.stderr)
+    job = {**queue_message_fields(text, cfg), "id": args.id, "ledger_id": ledger_id, "timestamp": time.time()}
+    render.write_job(job)
+    if args.wait <= 0:
+        print(f"Render {args.id} queued for {session_id}; exit 1 until it is made (--wait 0)", file=sys.stderr)
+        sys.exit(1)
+    deadline = time.monotonic() + args.wait
+    while time.monotonic() < deadline:
+        hit = next((o for o in reversed(ledger.outcomes(session_id)) if o.get("id") == ledger_id), None)
+        if hit is not None and hit.get("outcome") in (render.OUTCOME_RENDERED, "failed", "dropped"):
+            if hit["outcome"] == render.OUTCOME_RENDERED:
+                # The daemon's path is its HOME's; ~/.claude-tts is the same directory here.
+                clip = next((p for p in render.clip_paths(session_id, args.id)[:-1] if p.exists()), None)
+                print(clip or hit.get("path", ""))
+                sys.exit(0 if clip else 1)
+            reason = f" ({hit['reason']})" if hit.get("reason") else ""
+            print(f"Render {args.id}: {hit['outcome']}{reason}", file=sys.stderr)
+            sys.exit(1)
+        time.sleep(0.25)
+    print(f"Render {args.id}: not made after {args.wait:.0f}s; it stays queued", file=sys.stderr)
+    sys.exit(1)
+
+
 SUMMON_SOURCE = "summon"
 SUMMON_DEFAULT_VOLUME = 80
 SUMMON_DEFAULT_WAIT_S = 120.0
@@ -5300,6 +5376,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--full", action="store_true", help="Print each row's whole text")
     p.add_argument("--json", action="store_true", help="JSON rows")
     p.set_defaults(func=cmd_ledger)
+
+    # --- render ---
+    p = subparsers.add_parser(
+        "render",
+        help="This room's words from a file as an audio clip (m4a), made by the daemon, never played; prints its path",
+    )
+    p.add_argument("--from-file", metavar="PATH", help="The text to speak, filtered as a reply")
+    p.add_argument("--id", help="The clip's name: ~/.claude-tts/render/<room>/<id>.m4a (letters, digits, . _ -)")
+    p.add_argument("--wait", type=float, default=RENDER_DEFAULT_WAIT_S, help="Seconds to wait for the clip")
+    p.add_argument("--done", metavar="ID", help="Delete a used clip and its card")
+    p.set_defaults(func=cmd_render)
 
     # --- summon ---
     p = subparsers.add_parser(

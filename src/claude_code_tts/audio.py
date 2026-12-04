@@ -781,6 +781,16 @@ def write_queue_message(
     resident model rather than loading its own. extra adds fields as they are
     (`claude-tts summon`: lane, source, summon, volume).
     """
+    queue_file, _ = msgqueue.write_message(queue_message_fields(text, config, engine=engine, extra=extra))
+
+    debug(f"Wrote to queue: {queue_file} (speed={config.speed})")
+    return queue_file
+
+
+def queue_message_fields(
+    text: str, config: TTSConfig, *, engine: str = "", extra: dict | None = None
+) -> dict:
+    """What a queue message says about its words and voice; a render job carries the same."""
     method = config.speed_method or "playback"
 
     message = {
@@ -811,11 +821,7 @@ def write_queue_message(
         message["id"] = config.message_id
     if extra:
         message.update(extra)
-
-    queue_file, _ = msgqueue.write_message(message)
-
-    debug(f"Wrote to queue: {queue_file} (speed={config.speed})")
-    return queue_file
+    return message
 
 
 def daemon_healthy() -> bool:

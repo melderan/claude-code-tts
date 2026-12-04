@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from claude_code_tts import ledger as voice_ledger
-from claude_code_tts import msgqueue, spoken, summonsound, volume
+from claude_code_tts import msgqueue, render, spoken, summonsound, volume
 from claude_code_tts import state as daemon_state
 from claude_code_tts.audio import _set_last_error as audio_set_last_error
 from claude_code_tts.audio import (
@@ -1211,6 +1211,7 @@ def stream_message(
                 text=" ".join(spoken),
                 speed=speed,
                 tone=msg_info.get("tone", "neutral"),
+                ledger_id=str(msg_info.get("id") or ""),
             )
             audio_file.unlink(missing_ok=True)
 
@@ -1909,6 +1910,79 @@ def claim_message(msg: dict) -> spoken.Claim | None:
     return claim
 
 
+def render_job(path: Path, raw_config: dict) -> str:
+    """Make one render job's clip (render.py) and write its outcome; the outcome word.
+
+    Synthesized as the play path would speak it (prepare_message: persona, voice, tone,
+    pronounce), with no speaker line and no sound, and never played. A job older than
+    render_keep_hours is dropped: its caller gave up long ago and its clip would be pruned at
+    once. The job file goes whatever the outcome, so a job that fails is not retried forever.
+    """
+    job = render.read_job(path)
+    if job is None:
+        log(f"Render job {path.name} is unreadable; removed", "WARN")
+        path.unlink(missing_ok=True)
+        return "dropped"
+    session_id, render_id = job["session_id"], job["id"]
+    ledger_id = str(job.get("ledger_id") or "")
+    keep_hours, max_mb = render.limits(load_raw_config())
+
+    def outcome(word: str, reason: str = "", **extra: object) -> str:
+        if ledger_id and not voice_ledger.record_outcome(
+            session_id, ledger_id, word, reason, extra={"render_id": render_id, **extra}
+        ):
+            log(f"Voice ledger write failed for render {render_id} ({word})", "WARN")
+        path.unlink(missing_ok=True)
+        return word
+
+    queued_at = job.get("timestamp")
+    if isinstance(queued_at, (int, float)) and time.time() - queued_at > keep_hours * 3600:
+        log(f"Render {render_id} for {session_id} queued {(time.time() - queued_at) / 3600:.1f} h ago; dropped")
+        return outcome("dropped", "stale")
+    if not job["text"].strip():
+        return outcome("dropped", "empty")
+    p = prepare_message({**job, "_file": path}, raw_config)
+    log(f"Rendering {render_id} for {p.project} [{p.persona}, {p.voice_label}]: {p.text[:50]}...")
+    try:
+        ok, _ = synthesize_prepared(p)
+        clip = render.convert(p.audio_file, render.room_dir(session_id) / render_id) if ok else None
+        if clip is None:
+            why = (audio_last_error() or "synthesis failed") if not ok else "could not write the clip"
+            log(f"Render {render_id} failed: {why}", "ERROR")
+            return outcome("failed", why)
+        duration = get_wav_duration(p.audio_file)
+    finally:
+        p.audio_file.unlink(missing_ok=True)
+    playback_rate = p.effective_speed if p.effective_speed_method == "playback" else 1.0
+    card = {
+        "id": render_id,
+        "ledger_id": ledger_id,
+        "session_id": session_id,
+        "project": p.project,
+        "persona": p.persona,
+        "voice": p.voice_label,
+        "text": p.text,
+        "file": clip.name,
+        "format": "aac" if clip.suffix == ".m4a" else "wav",
+        "bytes": clip.stat().st_size,
+        "duration_s": round(duration, 2),
+        "playback_rate": round(playback_rate, 3),
+        "created_at": time.time(),
+    }
+    try:
+        render.write_card(clip, card)
+    except OSError as e:
+        log(f"Render {render_id}: card not written ({e}); the clip stands", "WARN")
+    pruned = render.prune(keep_hours, max_mb, keep=clip)
+    if pruned.aged or pruned.over_cap:
+        log(
+            f"Render prune: {pruned.aged} clip(s) over {keep_hours:g} h, {pruned.over_cap} over the "
+            f"{max_mb:g} MB cap, {pruned.bytes_freed / 1e6:.1f} MB freed"
+        )
+    log(f"Rendered {render_id}: {clip} ({card['bytes'] / 1e3:.0f} kB, {duration:.1f}s at rate 1, play at {playback_rate:g})")
+    return outcome(render.OUTCOME_RENDERED, path=str(clip), duration_s=card["duration_s"], playback_rate=card["playback_rate"])
+
+
 def _bridge_room_voice(room: str, on: bool | None) -> dict | None:
     """The bridge's /voice: the room's one switch (roomvoice.py), read (on None) or set.
 
@@ -2220,6 +2294,23 @@ def daemon_loop(lockpick: bool = False) -> None:
                     log(
                         f"Unloaded {name} worker: unused for {idle_s / 60:.0f} min; it reloads on the next message"
                     )
+            jobs = render.pending_jobs()
+            if jobs:
+                # A render makes no sound, so no hold, pause, call or mute waits for it; it
+                # runs between messages, on this thread, after any prefetch (one caller per worker).
+                prefetch.wait()
+                try:
+                    render_job(jobs[0], raw_config)
+                except Exception as e:  # noqa: BLE001  one bad job is removed, never retried each pass
+                    log(f"Render job {jobs[0].name} raised: {e}; removed", "ERROR")
+                    raised = render.read_job(jobs[0]) or {}
+                    if raised.get("ledger_id"):
+                        voice_ledger.record_outcome(
+                            raised["session_id"], str(raised["ledger_id"]), "failed", f"raised: {e}",
+                            extra={"render_id": raised["id"]},
+                        )
+                    jobs[0].unlink(missing_ok=True)
+                continue
             state = read_playback_state()
             preempt_seen = _PREEMPT["asked"]
             was_paused = ledger.paused
@@ -2672,6 +2763,7 @@ def daemon_loop(lockpick: bool = False) -> None:
                 text=text,
                 speed=effective_speed,
                 tone=tone.name,
+                ledger_id=str(msg.get("id") or ""),
             )
 
             wav_duration = get_wav_duration(audio_file)

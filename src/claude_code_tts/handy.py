@@ -12,9 +12,11 @@ not just WHAT they said. "JMO said this, and he was animated."
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import struct
@@ -865,6 +867,9 @@ class AnalyzerThread:
 SPEECH_HISTORY_DIR = Path.home() / ".claude-tts" / "speech_history"
 SPEECH_HISTORY_DB = Path.home() / ".claude-tts" / "handy_analysis.db"  # Same DB
 DEFAULT_SPEECH_HISTORY_LIMIT = 50
+# A history file younger than this may be a save in progress (its name is reserved
+# before its row lands), so the orphan sweep leaves it alone.
+SPEECH_HISTORY_ORPHAN_GRACE_S = 60.0
 
 
 def _init_speech_history_db(db_path: Path = SPEECH_HISTORY_DB) -> sqlite3.Connection:
@@ -893,6 +898,72 @@ def _init_speech_history_db(db_path: Path = SPEECH_HISTORY_DB) -> sqlite3.Connec
     return conn
 
 
+def _sidecar_name(wav_name: str) -> str:
+    """The JSON sidecar's file name beside a history WAV: the same stem, .json."""
+    return Path(wav_name).stem + ".json"
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _discard_history_files(history_dir: Path, wav_name: str) -> None:
+    """Remove a history WAV and its sidecar; a file that is already gone is fine."""
+    _unlink_quietly(history_dir / wav_name)
+    _unlink_quietly(history_dir / _sidecar_name(wav_name))
+
+
+def _write_sidecar(history_dir: Path, wav_name: str, record: dict[str, object]) -> None:
+    """Write the record as the WAV's JSON sidecar: a temp file beside it, then os.replace.
+
+    A failure is not raised. The WAV and its row stand without the sidecar.
+    """
+    final = history_dir / _sidecar_name(wav_name)
+    # The leading dot keeps the temp out of any listing of sidecars; a leftover one is swept.
+    tmp = history_dir / f".{final.name}.{secrets.token_hex(4)}.tmp"
+    try:
+        tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, final)
+    except (OSError, ValueError, TypeError):
+        _unlink_quietly(tmp)
+
+
+def _sweep_history_orphans(history_dir: Path, conn: sqlite3.Connection) -> None:
+    """Remove history files no row owns, and leftover temp files, once they are old enough.
+
+    A tts-*.wav or tts-*.json whose WAV has no speech_history row goes, and so does
+    a .tts-* temp file; each only when its mtime is older than the grace.
+    """
+    owned = {row[0] for row in conn.execute("SELECT file_name FROM speech_history").fetchall()}
+    cutoff = time.time() - SPEECH_HISTORY_ORPHAN_GRACE_S
+    try:
+        entries = list(history_dir.iterdir())
+    except OSError:
+        return
+    for path in entries:
+        name = path.name
+        wav_name: str | None
+        if name.startswith("tts-") and name.endswith(".json"):
+            wav_name = name[: -len(".json")] + ".wav"
+        elif name.startswith("tts-") and name.endswith(".wav"):
+            wav_name = name
+        elif name.startswith(".tts-"):
+            wav_name = None
+        else:
+            continue
+        if wav_name is not None and wav_name in owned:
+            continue
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_mtime > cutoff:
+                continue
+            path.unlink()
+        except OSError:
+            continue
+
+
 def save_speech_wav(
     wav_path: Path,
     session_id: str = "",
@@ -904,11 +975,15 @@ def save_speech_wav(
     history_limit: int = DEFAULT_SPEECH_HISTORY_LIMIT,
     history_dir: Path = SPEECH_HISTORY_DIR,
     db_path: Path = SPEECH_HISTORY_DB,
+    ledger_id: str = "",
 ) -> Path | None:
     """Copy a generated WAV to speech history before playback.
 
-    Returns the path to the history copy, or None on failure.
-    Enforces history_limit by removing oldest files.
+    Returns the path to the history copy, or None on failure. The copy gets a row
+    in speech_history (text cut to 500 characters) and a JSON sidecar beside it with
+    the full text and the ledger id. A row that does not land removes the copy, so
+    no file is left without a row. Enforces history_limit by removing the oldest
+    rows with their files, then removes orphans older than the grace.
     """
     if not wav_path.exists():
         return None
@@ -936,7 +1011,9 @@ def save_speech_wav(
         return None
 
     try:
-        shutil.copy2(wav_path, hist_path)
+        # copyfile, not copy2: copy2 would carry the source's mtime onto the copy, and the
+        # orphan sweep reads an old mtime as abandoned while this save has no row yet.
+        shutil.copyfile(wav_path, hist_path)
     except OSError:
         hist_path.unlink(missing_ok=True)
         return None
@@ -950,26 +1027,49 @@ def save_speech_wav(
         pass
 
     # Store metadata
-    conn = _init_speech_history_db(db_path)
     try:
-        conn.execute(
-            """INSERT INTO speech_history
-               (file_name, created_at, session_id, project, persona, text, speed, tone, duration_seconds)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (hist_name, ts, session_id, project, persona, text[:500], speed, tone, duration),
-        )
-        conn.commit()
+        conn = _init_speech_history_db(db_path)
+    except (sqlite3.Error, OSError):
+        _discard_history_files(history_dir, hist_name)
+        return None
+    try:
+        try:
+            conn.execute(
+                """INSERT INTO speech_history
+                   (file_name, created_at, session_id, project, persona, text,
+                    speed, tone, duration_seconds)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (hist_name, ts, session_id, project, persona, text[:500], speed, tone, duration),
+            )
+            conn.commit()
+        except sqlite3.Error:
+            # No row, so no file: take the copy back rather than leave it orphaned.
+            _discard_history_files(history_dir, hist_name)
+            return None
 
-        # Enforce limit: delete oldest beyond threshold
+        # The sidecar carries what the row cannot: the full text and the ledger id.
+        _write_sidecar(history_dir, hist_name, {
+            "id": ledger_id,
+            "session_id": session_id,
+            "project": project,
+            "persona": persona,
+            "text": text,
+            "created_at": ts,
+            "duration_seconds": duration,
+            "wav": hist_name,
+        })
+
+        # Enforce limit: delete oldest beyond threshold, with each pruned row's sidecar
         rows = conn.execute(
             "SELECT id, file_name FROM speech_history ORDER BY created_at DESC, id DESC"
         ).fetchall()
         if len(rows) > history_limit:
             for row_id, old_name in rows[history_limit:]:
-                old_path = history_dir / old_name
-                old_path.unlink(missing_ok=True)
+                _discard_history_files(history_dir, old_name)
                 conn.execute("DELETE FROM speech_history WHERE id = ?", (row_id,))
             conn.commit()
+
+        _sweep_history_orphans(history_dir, conn)
     finally:
         conn.close()
 

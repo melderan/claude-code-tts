@@ -1,6 +1,8 @@
 """Tests for the Handy audio analyzer."""
 
+import json
 import math
+import os
 import sqlite3
 import struct
 import time
@@ -14,6 +16,7 @@ from claude_code_tts.handy import (
     AudioFeatures,
     _autocorrelation_pitch,
     _detect_pauses,
+    _init_speech_history_db,
     _read_pcm_samples,
     _rms,
     _windowed_rms,
@@ -418,6 +421,146 @@ class TestSpeechHistory:
 
         save_speech_wav(wav, history_dir=hist_dir, db_path=db)
         assert wav.exists()  # Original still there
+
+    def test_sidecar_holds_the_full_text_and_the_row_fields(self, tmp_path):
+        hist_dir = tmp_path / "history"
+        db = tmp_path / "analysis.db"
+        wav = tmp_path / "long.wav"
+        make_sine_wav(wav, duration=0.3)
+        long_text = " ".join(f"sentence {i} of the reply." for i in range(60))
+        assert len(long_text) > 500
+
+        result = save_speech_wav(
+            wav, session_id="sess-1", project="proj", persona="claude-prime",
+            text=long_text, speed=1.5, history_dir=hist_dir, db_path=db,
+            ledger_id="ledger-42",
+        )
+        assert result is not None
+        sidecar = hist_dir / (result.stem + ".json")
+        assert sidecar.exists()
+
+        (row,) = get_speech_history(limit=10, db_path=db)
+        record = json.loads(sidecar.read_text(encoding="utf-8"))
+        assert record == {
+            "id": "ledger-42",
+            "session_id": "sess-1",
+            "project": "proj",
+            "persona": "claude-prime",
+            "text": long_text,
+            "created_at": row["created_at"],
+            "duration_seconds": row["duration_seconds"],
+            "wav": result.name,
+        }
+        assert row["text"] == long_text[:500]  # the row keeps the cut; the sidecar does not
+        assert row["file_name"] == result.name
+        # Only the WAV and its sidecar: the temp file was renamed away
+        assert sorted(p.name for p in hist_dir.iterdir()) == sorted(
+            [result.name, sidecar.name]
+        )
+
+    def test_prune_removes_the_sidecar_with_its_wav(self, tmp_path):
+        hist_dir = tmp_path / "history"
+        db = tmp_path / "analysis.db"
+        saved = []
+        for i in range(4):
+            wav = tmp_path / f"prune_{i}.wav"
+            make_sine_wav(wav, duration=0.2)
+            saved.append(save_speech_wav(
+                wav, text=f"msg {i}", history_limit=2,
+                history_dir=hist_dir, db_path=db,
+            ))
+
+        assert all(path is not None for path in saved)
+        kept = [path for path in saved[2:] if path is not None]
+        pruned = [path for path in saved[:2] if path is not None]
+        for path in pruned:
+            assert not path.exists()
+            assert not (hist_dir / (path.stem + ".json")).exists()
+        expected = []
+        for path in kept:
+            assert path.exists()
+            assert (hist_dir / (path.stem + ".json")).exists()
+            expected += [path.name, path.stem + ".json"]
+        assert sorted(p.name for p in hist_dir.iterdir()) == sorted(expected)
+
+    def test_orphans_older_than_grace_go_and_fresh_ones_stay(self, tmp_path):
+        hist_dir = tmp_path / "history"
+        hist_dir.mkdir()
+        db = tmp_path / "analysis.db"
+        old = time.time() - 120  # past the 60 s grace
+        orphans = {
+            "old_wav": hist_dir / "tts-1000.000-gone.wav",
+            "old_json": hist_dir / "tts-1000.000-gone.json",
+            "old_tmp": hist_dir / ".tts-1000.000-gone.json.abcd1234.tmp",
+            "fresh_wav": hist_dir / "tts-2000.000-new.wav",
+            "fresh_json": hist_dir / "tts-2000.000-new.json",
+        }
+        for path in orphans.values():
+            path.write_bytes(b"orphan")
+        for key in ("old_wav", "old_json", "old_tmp"):
+            os.utime(orphans[key], (old, old))
+
+        wav = tmp_path / "live.wav"
+        make_sine_wav(wav, duration=0.2)
+        live = save_speech_wav(wav, text="live", history_dir=hist_dir, db_path=db)
+        assert live is not None
+
+        for key in ("old_wav", "old_json", "old_tmp"):
+            assert not orphans[key].exists(), key
+        for key in ("fresh_wav", "fresh_json"):
+            assert orphans[key].exists(), key
+        assert live.exists()
+        assert (hist_dir / (live.stem + ".json")).exists()
+
+    def test_failed_insert_leaves_no_wav(self, tmp_path, monkeypatch):
+        hist_dir = tmp_path / "history"
+        db = tmp_path / "analysis.db"
+        real_conn = _init_speech_history_db(db)
+
+        class InsertRefused:
+            """A connection whose INSERT raises, as a locked or full database does."""
+
+            def execute(self, sql, params=()):
+                if sql.lstrip().upper().startswith("INSERT"):
+                    raise sqlite3.OperationalError("disk I/O error (test)")
+                return real_conn.execute(sql, params)
+
+            def commit(self):
+                real_conn.commit()
+
+            def close(self):
+                real_conn.close()
+
+        monkeypatch.setattr(
+            "claude_code_tts.handy._init_speech_history_db",
+            lambda path: InsertRefused(),
+        )
+        wav = tmp_path / "refused.wav"
+        make_sine_wav(wav, duration=0.2)
+
+        result = save_speech_wav(wav, text="no row", history_dir=hist_dir, db_path=db)
+        assert result is None
+        assert wav.exists()  # the source is never touched
+        assert list(hist_dir.iterdir()) == []  # no copy, no sidecar, no reservation
+
+    def test_sidecar_write_failure_keeps_the_save(self, tmp_path, monkeypatch):
+        hist_dir = tmp_path / "history"
+        db = tmp_path / "analysis.db"
+
+        def refuse(src, dst):
+            raise OSError("disk full (test)")
+
+        monkeypatch.setattr("claude_code_tts.handy.os.replace", refuse)
+        wav = tmp_path / "sidecar.wav"
+        make_sine_wav(wav, duration=0.2)
+
+        result = save_speech_wav(
+            wav, text="kept anyway", history_dir=hist_dir, db_path=db,
+        )
+        assert result is not None
+        assert result.exists()
+        assert [h["text"] for h in get_speech_history(limit=10, db_path=db)] == ["kept anyway"]
+        assert [p.name for p in hist_dir.iterdir()] == [result.name]  # temp cleaned up
 
 
 class TestReadPCMSamples:
