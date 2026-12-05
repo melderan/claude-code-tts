@@ -1051,6 +1051,49 @@ def test_a_mute_forced_between_the_read_and_the_write_is_never_undone(
     assert status == 409 and rooms["jmo"] is False and fake.state["let_through"] == ["tts"]
 
 
+def test_the_installers_global_mute_moves_the_rev_so_a_stale_let_turns_no_voice_on(
+    tts_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """codex-tts, 12-05 (53be): a page reads the list, the installer menu's toggle mutes everyone, the old POST comes.
+
+    The room has no flag of its own, so the global `muted` is its mute (roomvoice._muted). The
+    revision is read from the real files (config.voice_marks), the toggle is the installer's own.
+    """
+    import claude_code_tts.install as install_mod
+    from claude_code_tts import roomvoice
+
+    cfg = tts_home / "config.json"
+    cfg.write_text(json.dumps({"muted": False}))
+    monkeypatch.setattr(config_mod, "TTS_CONFIG_FILE", cfg)
+    monkeypatch.setattr(install_mod, "TTS_CONFIG_FILE", cfg)
+    monkeypatch.setattr(install_mod, "TTS_SESSIONS_DIR", tts_home / "sessions.d")
+    (tts_home / "sessions.d").mkdir()
+    config_mod.session_file("jmo").write_text(json.dumps({"persona": "claude-connery"}))
+
+    def room_voice(room: str, on: bool | None) -> dict | None:
+        if room != "jmo":
+            return None
+        if on is not None:
+            config_mod.set_session_muted("jmo", not on)
+        voice = not roomvoice._muted("jmo", config_mod.load_raw_config())
+        return {"room": room, "on": voice, "audible": voice, "reasons": [], "sessions": ["jmo"]}
+
+    fake = FakeHoldState()
+    b = Bridge(log_fn=lambda _: None, read_playback_state=fake.read, clear_current_message=fake.clear,
+               set_paused=fake.set_paused, set_let_through=fake.set_let_through, room_voice=room_voice)
+    assert b.start({"bind": "127.0.0.1", "port": 0, "allowed_origins": ["https://ok.example"]})
+    try:
+        call(b, "POST", "/pause", {"let": ["jmo"]})
+        page_rev = _rev(b)
+        assert install_mod.toggle_global_mute() is True
+        status, body, _ = call(b, "POST", "/pause", {"let": ["jmo"], "let_rev": page_rev})
+        assert status == 409 and body["let_rev"] != page_rev
+        assert "muted" not in config_mod.session_read("jmo"), "no flag was written over the global mute"
+        assert room_voice("jmo", None)["on"] is False  # type: ignore[index]
+    finally:
+        b.stop()
+
+
 def test_let_rev_names_the_hold_its_rooms_and_the_mutes_not_their_order() -> None:
     held = {"paused": True, "paused_by": "user", "paused_since": 100.0, "let_through": ["a", "b"]}
     assert let_rev(held) == let_rev({**held, "let_through": ["b", "a"]})

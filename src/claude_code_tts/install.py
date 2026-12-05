@@ -1486,19 +1486,22 @@ def _migrate_speak_by_default() -> None:
     """
     if not TTS_CONFIG_FILE.exists():
         return
-    config = load_config()
-    try:
-        stored_version = int(config.get("version", 1))
-    except (TypeError, ValueError):
-        stored_version = 1
-    if stored_version >= CONFIG_VERSION:
-        return
+    from claude_code_tts.config import voice_lock
 
-    flipped = [key for key in ("default_muted", "muted") if config.get(key)]
-    for key in flipped:
-        config[key] = False
-    config["version"] = CONFIG_VERSION
-    save_config(config)
+    with voice_lock():  # it writes the global mute, a part of the bridge's let_rev
+        config = load_config()
+        try:
+            stored_version = int(config.get("version", 1))
+        except (TypeError, ValueError):
+            stored_version = 1
+        if stored_version >= CONFIG_VERSION:
+            return
+
+        flipped = [key for key in ("default_muted", "muted") if config.get(key)]
+        for key in flipped:
+            config[key] = False
+        config["version"] = CONFIG_VERSION
+        save_config(config)
 
     if flipped:
         success(f"New sessions now speak: {' and '.join(flipped)} came from before 9.23.0 and are now false")
@@ -1612,11 +1615,27 @@ def load_config() -> dict:
 
 
 def save_config(config: dict) -> None:
-    """Save config to file."""
-    TTS_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    """Save config to file, atomically: a reader (the daemon, the bridge's let_rev) never sees half of it."""
+    from claude_code_tts.config import atomic_write_json
+
     TTS_SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-    with open(TTS_CONFIG_FILE, "w") as f:
-        json.dump(config, f, indent=2)
+    atomic_write_json(TTS_CONFIG_FILE, config)
+
+
+def toggle_global_mute() -> bool:
+    """Flip config.json's global `muted` (the menu's mute entry) under the voice lock; returns the new state.
+
+    The global mute is the mute of every session with no flag of its own, so it is part of the
+    bridge's let_rev (config.voice_marks) and its writer takes config.voice_lock, as every other
+    mute does (codex-tts, 12-05: a page's stale let list passed the compare after this toggle).
+    """
+    from claude_code_tts.config import voice_lock
+
+    with voice_lock():
+        config = load_config()
+        config["muted"] = not config.get("muted", False)
+        save_config(config)
+    return bool(config["muted"])
 
 
 def get_installed_version() -> str | None:
@@ -2353,10 +2372,7 @@ def do_interactive() -> None:
         do_download_voices()
         do_interactive()  # Return to main menu
     elif action == "mute":
-        config = load_config()
-        config["muted"] = not config["muted"]
-        save_config(config)
-        state = "muted" if config["muted"] else "unmuted"
+        state = "muted" if toggle_global_mute() else "unmuted"
         success(f"TTS is now {state}")
         do_interactive()  # Return to main menu
     elif action == "uninstall":

@@ -288,7 +288,8 @@ page would turn jmo's voice back on.
 
 - Every `GET /pause` and `POST /pause` reply carries `let_rev`, a 16-character revision. It
   covers the person's hold, the rooms on its list and every session's mute (each session file's
-  `muted`, and `default_muted`). Order does not count, and any mute of any room moves it.
+  `muted`, config.json's global `muted`, which is the mute of every session with no flag of its
+  own, and `default_muted`). Order does not count, and any mute of any room moves it.
 - Only a `let` sent with the current `let_rev` can turn a voice on. When anything that
   `let_rev` covers has moved since the page read it, the `POST` is refused with `409`. The
   reply is the state as it is now, with `changed: false` and an `error`, and nothing is
@@ -299,11 +300,15 @@ page would turn jmo's voice back on.
   changed can still hold and let unmuted rooms through.
 - The compare and the write are one step. Every writer of a mute or of the list
   (`claude-tts mute`, `mute --room`, `mute --all`, `unmute --all`, `voice`, `/voice`, this
-  route) takes the flock on `~/.claude-tts/voice.lock` first. On the daemon's machine no mute
-  can land between the check and the write. A writer that holds the lock past 5 s gives `503`,
-  and nothing is written. A mute sent from inside a sandbox reaches the lock file over the
-  sandbox's mount. flock is enforced inside one VM, but between a VM and the Mac it is not
-  proven yet.
+  route, the installer menu's mute toggle and its one-time 9.23.0 migration) takes the flock on
+  `~/.claude-tts/voice.lock` first. On the daemon's machine no mute can land between the check
+  and the write. A writer that holds the lock past 5 s gives `503`, and nothing is written.
+- That guarantee stops at the daemon's machine. A mute sent from inside a sandbox reaches the
+  lock file over the sandbox's mount, and flock does not cross that mount: on 2026-12-05 a
+  sandbox took, at once, the flock the Mac daemon was holding on `daemon.lock`. So a sandbox's
+  mute that lands in the moment between this route's compare and its write (one file read and
+  one rename) can still be undone by a stale list. Closing that needs one lock authority: a
+  mute sent from a sandbox applied by the daemon itself. Not built yet.
 - `let_rev` that is not a string is `400`.
 
 While a click plays through a person's hold, `{}` and

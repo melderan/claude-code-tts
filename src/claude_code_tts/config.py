@@ -274,8 +274,10 @@ def voice_lock(timeout_s: float = VOICE_LOCK_TIMEOUT_S) -> Generator[None]:
     (codex-tts, 12-05: a mute landing between the bridge's check and its write). Reentrant in one
     thread: the bridge holds it while the room switch it calls takes it again. A holder that does
     not let go within timeout_s raises TimeoutError; nothing is written then. Over a sandbox's
-    virtiofs mount flock holds inside one VM (spikes/virtiofs-locks, 2026-11-20); between the
-    guest and the Mac it is not proven.
+    virtiofs mount flock holds inside one VM (2026-11-20) and does NOT reach the Mac: on
+    2026-12-05 a guest took at once the flock the running Mac daemon held on daemon.lock. A mute
+    from a sandbox is therefore not excluded from the bridge's compare-and-write; that needs one
+    lock authority (the daemon applying a sandbox's mute), not built yet (docs/http-bridge.md).
     """
     with _voice_rlock:
         depth = getattr(_voice_depth, "n", 0)
@@ -309,12 +311,18 @@ def voice_lock(timeout_s: float = VOICE_LOCK_TIMEOUT_S) -> Generator[None]:
 
 
 def voice_marks() -> list[list[object]]:
-    """Every session's mute as written, sorted, and the global default: what a mute anywhere changes.
+    """Every session's mute as written, sorted, the global mute and the default: what a mute anywhere changes.
 
     Part of the bridge's let_rev, so a page that read the list before any mute, of any room and
-    by any writer, holds a revision that no longer matches.
+    by any writer, holds a revision that no longer matches. The global `muted` is the mute of
+    every session with no flag of its own (roomvoice._muted), so it counts too (codex-tts, 12-05,
+    after the installer's menu toggle let a stale list pass the compare).
     """
-    marks: list[list[object]] = [["*default", bool(load_raw_config().get("default_muted"))]]
+    raw = load_raw_config()
+    marks: list[list[object]] = [
+        ["*default", bool(raw.get("default_muted"))],
+        ["*global", raw.get("muted") is True],
+    ]
     try:
         files = sorted(TTS_SESSIONS_DIR.glob("*.json"))
     except OSError:
