@@ -513,8 +513,11 @@ def _write_playback_state_locked(
         # (updated_at moves on each); a restart reads the hold's true age from it.
         if paused and not state.get("paused"):
             state["paused_since"] = time.time()
+            state["let_through_at"] = time.time()
         elif not paused:
             state.pop("paused_since", None)
+            if "let_through" in state:
+                state["let_through_at"] = time.time()
             state.pop("let_through", None)
             state.pop("mic_held", None)
             state.pop("mic_held_since", None)
@@ -537,6 +540,9 @@ def _write_playback_state_locked(
         state.pop("paused_from", None)
     if let_through is not UNSET:
         rooms = [str(r) for r in let_through] if isinstance(let_through, list) else []
+        # When the list was last written, by anyone: a mute operation replayed after a crash moves
+        # the list only if nobody wrote it since its plan (mutes.py, codex-tts 849f).
+        state["let_through_at"] = time.time()
         if rooms:
             state["let_through"] = rooms
         else:

@@ -25,7 +25,6 @@ from claude_code_tts.state import (
     lets_through,
     read_playback_state,
     room_tag,
-    write_playback_state,
 )
 
 
@@ -148,24 +147,6 @@ def set_room_voice(
     return room_voice(room, daemon_up=daemon_up)
 
 
-def set_room_voice_here(room: str, on: bool, source: dict | None = None) -> bool:
-    """set_room_voice's writes, for the authority under the voice lock; False when no session is the room's."""
-    sessions = room_sessions(room)
-    if not sessions:
-        return False
-    with config_mod.voice_lock():  # the mutes and the list move together (bridge let_rev, 9.98.1)
-        for sid in sessions:
-            mutes.write_session(sid, not on, source)
-        state = read_playback_state()
-        if state.get("paused") and state.get("paused_by") == "user":
-            listed = [str(r) for r in state.get("let_through") or []]
-            if on and not any(lets_through(s, listed) for s in sessions):
-                write_playback_state(let_through=listed + [room])
-            elif not on:
-                take_off_the_list_here(sessions)
-    return True
-
-
 # One bit (JMO, 2026-12-02: "I was hoping that the toggle box in HEAR is just a graphical toggle
 # for the same thing you are doing"). hear's box writes the hold's let-through list (POST /pause
 # let); `claude-tts mute` writes the session mute. On 12-02 the box let a room through while a
@@ -186,18 +167,6 @@ def voice_on_for(rooms: list[str], *, daemon_up: bool | None = None) -> list[str
     return list(_run({"op": "let", "rooms": list(rooms)}).get("turned_on") or [])
 
 
-def voice_on_for_here(rooms: list[str]) -> list[str]:
-    """voice_on_for's writes, for the authority under the voice lock."""
-    turned = []
-    for room in dict.fromkeys(rooms):
-        sessions = room_sessions(room)
-        raw = config_mod.load_raw_config()
-        if sessions and any(_muted(s, raw) for s in sessions):
-            set_room_voice_here(room, True)
-            turned.append(room)
-    return turned
-
-
 def take_off_the_list(session_ids: list[str]) -> list[str]:
     """Under a person's hold, remove every let-through entry that lets one of these sessions through.
 
@@ -206,19 +175,6 @@ def take_off_the_list(session_ids: list[str]) -> list[str]:
     Applied by the mute authority; NotApplied when it was not.
     """
     return list(_run({"op": "off_list", "sessions": list(session_ids)}).get("off_list") or [])
-
-
-def take_off_the_list_here(session_ids: list[str]) -> list[str]:
-    """take_off_the_list's writes, for the authority under the voice lock."""
-    with config_mod.voice_lock():
-        state = read_playback_state()
-        if not (state.get("paused") and state.get("paused_by") == "user"):
-            return []
-        listed = [str(r) for r in state.get("let_through") or []]
-        gone = [e for e in listed if any(lets_through(s, [e]) for s in session_ids)]
-        if gone:
-            write_playback_state(let_through=[e for e in listed if e not in gone])
-        return gone
 
 
 def describe(view: dict) -> str:

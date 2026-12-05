@@ -48,7 +48,8 @@ ALL = "@all"
 MIGRATED = ".migrated"
 # An outcome is kept this long for a caller that waits or retries, then pruned on the next pass,
 # so done/ stays the size of a day's mutes. A retry after that is applied again, which every
-# operation allows: each sets a state, none toggles one, except toggle_all, whose caller waits.
+# operation allows: each sets a state, none flips one. toggle_all carries the state its caller
+# read (from) and the one it asks for (to), so a replay after a crash, or a retry, flips nothing twice.
 DONE_KEEP_S = 86400
 WAIT_S = 10.0
 LOCK_TIMEOUT_S = config_mod.VOICE_LOCK_TIMEOUT_S
@@ -194,42 +195,63 @@ def _copy_to_legacy(session_id: str, flag: bool | None, source: dict | None) -> 
         config_mod.debug(f"mutes: old key of {session_id} not copied: {e}")
 
 
-def write_session(session_id: str, flag: bool | None, source: dict | None = None) -> None:
-    """Set a session's own mute. A mute over a mute keeps its first writer; an unmute or a clear drops it."""
+def session_entry(session_id: str, flag: bool | None, source: dict | None, now: float) -> dict:
+    """The entry a session's mute write would leave: a mute over a mute keeps its first writer.
+
+    `at` is when the entry was written (a replay after a crash skips an entry written later);
+    when the session went silent is muted_from's own time.
+    """
     if not valid_session(session_id):
         raise ValueError(f"not a session id: {session_id!r}")
     old = entry(session_id)
     if old is None:
         legacy = config_mod.session_read(session_id)
         old = {"muted": legacy.get("muted"), "muted_from": legacy.get("muted_from")}
-    data: dict = {"muted": flag, "at": time.time()}
+    data: dict = {"muted": flag, "at": now}
     keep = old.get("muted_from") if old.get("muted") is True else None
     if flag is True:
         if isinstance(keep, dict):
             data["muted_from"] = keep
-            data["at"] = old.get("at", data["at"])
         elif source:
             data["muted_from"] = source
+    return data
+
+
+def _write_entry(session_id: str, data: dict) -> None:
     atomic_write_json(MUTES_DIR / f"{session_id}.json", data)
-    _copy_to_legacy(session_id, flag, data.get("muted_from"))
+    _copy_to_legacy(session_id, data.get("muted"), data.get("muted_from"))
+
+
+def _write_all_entry(data: dict) -> None:
+    atomic_write_json(MUTES_DIR / f"{ALL}.json", data)
+    try:  # the old keys too, for an older reader; config.json is rewritten whole by others
+        raw = config_mod.load_raw_config()
+        if raw:
+            raw.update({k: data[k] for k in ("muted", "default_muted")})
+            config_mod.save_raw_config(raw)
+    except OSError as e:
+        config_mod.debug(f"mutes: config.json's old keys not copied: {e}")
+
+
+def write_session(session_id: str, flag: bool | None, source: dict | None = None) -> None:
+    """Set a session's own mute now. Only inside an operation, or a test's setup."""
+    _write_entry(session_id, session_entry(session_id, flag, source, time.time()))
 
 
 def write_all(*, muted: bool | None = None, default_muted: bool | None = None) -> dict:
-    """Set the global mute and/or default_muted; the state afterwards."""
+    """Set the global mute and/or default_muted now; the state afterwards. Only inside an operation, or a test's setup."""
+    g = _all_entry(muted, default_muted, time.time())
+    _write_all_entry(g)
+    return {k: g[k] for k in ("muted", "default_muted")}
+
+
+def _all_entry(muted: bool | None, default_muted: bool | None, now: float) -> dict:
     g = all_state()
     if muted is not None:
         g["muted"] = muted
     if default_muted is not None:
         g["default_muted"] = default_muted
-    atomic_write_json(MUTES_DIR / f"{ALL}.json", {**g, "at": time.time()})
-    try:  # the old keys too, for an older reader; config.json is rewritten whole by others
-        raw = config_mod.load_raw_config()
-        if raw:
-            raw.update(g)
-            config_mod.save_raw_config(raw)
-    except OSError as e:
-        config_mod.debug(f"mutes: config.json's old keys not copied: {e}")
-    return g
+    return {**g, "at": now}
 
 
 def migrate_once() -> bool:
@@ -259,115 +281,229 @@ def migrate_once() -> bool:
     return True
 
 
-# --- Operations ---
+# --- Operations: each is planned whole, then executed ---
+#
+# codex-tts, 12-05 (849f): a daemon that dies after an operation's writes and before its outcome
+# applies the same id again at its next pass. An operation that read the state when it ran gave
+# another answer the second time (a toggle flipped back; a mute's "taken off the list" came back
+# empty), and a write made on the Mac between the crash and the replay was written over.
+#
+# So an operation is a plan first: every entry it will write, stamped with the plan's time, the
+# let-through list before and after, and the outcome. Away from the daemon the plan is written
+# into the operation's file before anything else is (write ahead). A replay executes the saved
+# plan: an entry written since the plan's time is skipped, the list moves only if it is still
+# what the plan found, and the outcome is the plan's.
 
 
-def _op_session(op: dict) -> dict:
+def _person_list() -> list[str] | None:
+    """The let-through list of a person's hold, or None when no person's hold is on."""
+    from claude_code_tts.state import read_playback_state
+
+    held = read_playback_state()
+    if not (held.get("paused") and held.get("paused_by") == "user"):
+        return None
+    return [str(r) for r in held.get("let_through") or []]
+
+
+def _plan(result: dict, now: float, *, entries: dict | None = None, all_entry: dict | None = None,
+          before: list[str] | None = None, after: list[str] | None = None) -> dict:
+    plan: dict = {"at": now, "entries": entries or {}, "all": all_entry, "result": result}
+    if before is not None and after is not None and after != before:
+        plan["list"] = {"before": before, "after": after}
+    return plan
+
+
+def _listed_for(session_ids: list[str], listed: list[str]) -> list[str]:
+    """The entries of a let-through list that let one of these sessions through."""
+    from claude_code_tts.state import lets_through
+
+    return [e for e in listed if any(lets_through(s, [e]) for s in session_ids)]
+
+
+def _plan_session(op: dict, now: float) -> dict:
     sids = [str(s) for s in op.get("sessions") or []]
     flag = op.get("muted")
     if not sids or flag not in (True, False, None) or not all(valid_session(s) for s in sids):
         raise ValueError("session needs sessions (ids) and muted true, false or null")
-    from claude_code_tts.roomvoice import take_off_the_list_here
+    entries = {sid: session_entry(sid, flag, op.get("source"), now) for sid in sids}
+    listed = _person_list()
+    gone = _listed_for(sids, listed) if flag is True and listed is not None else []
+    after = [e for e in listed if e not in gone] if listed is not None else None
+    return _plan({"sessions": sids, "off_list": gone}, now, entries=entries, before=listed, after=after)
 
-    for sid in sids:
-        write_session(sid, flag, op.get("source"))
-    gone = take_off_the_list_here(sids) if flag is True else []
-    return {"sessions": sids, "off_list": gone}
 
-
-def _op_all(op: dict) -> dict:
+def _plan_all(op: dict, now: float) -> dict:
     flag = op.get("muted")
     if flag not in (True, False):
         raise ValueError("all needs muted true or false")
-    from claude_code_tts.state import read_playback_state, write_playback_state
-
-    write_all(muted=flag, default_muted=flag)
-    count = 0
+    entries = {}
     for sid in known_sessions():
         if not valid_session(sid):
             continue
         if flag:
-            write_session(sid, True, op.get("source"))
-            count += 1
+            entries[sid] = session_entry(sid, True, op.get("source"), now)
         elif session_flag(sid) is not None:
-            write_session(sid, None)
-            count += 1
-    listed: list[str] = []
-    if flag:  # every room muted, so a person's hold lets nobody through (9.98.0)
-        held = read_playback_state()
-        if held.get("paused") and held.get("paused_by") == "user":
-            listed = [str(r) for r in held.get("let_through") or []]
-            if listed:
-                write_playback_state(let_through=[])
-    return {"sessions": count, "off_list": listed}
+            entries[sid] = session_entry(sid, None, None, now)
+    listed = _person_list()
+    # Every room muted, so a person's hold lets nobody through (9.98.0).
+    gone = list(listed) if flag and listed else []
+    after: list[str] | None = [] if gone else None
+    return _plan({"sessions": len(entries), "off_list": gone}, now, entries=entries,
+                 all_entry=_all_entry(flag, flag, now), before=listed, after=after)
 
 
-def _op_toggle_all(op: dict) -> dict:
-    return {"muted": write_all(muted=not all_state()["muted"])["muted"]}
+def toggle_all_op() -> dict:
+    """The installer menu's toggle as an operation: the global mute the caller reads now, and its opposite."""
+    now = all_state()["muted"]
+    return {"op": "toggle_all", "from": now, "to": not now}
 
 
-def _op_room(op: dict) -> dict:
-    from claude_code_tts.roomvoice import set_room_voice_here
+def _plan_toggle_all(op: dict, now: float) -> dict:
+    """Set the global mute to `to`, the opposite of what the caller read (`from`); already there writes nothing.
+
+    A toggle that read the state when it ran flipped it back on a replay, and a caller that timed
+    out and retried flipped it twice (codex-tts 849f). The caller's read decides, so a toggle is
+    the state its caller asked for.
+    """
+    frm, to = op.get("from"), op.get("to")
+    if frm not in (True, False) or to is not (not frm):
+        raise ValueError("toggle_all needs from (the global mute read) and to, its opposite")
+    write = None if all_state()["muted"] == to else _all_entry(to, None, now)
+    return _plan({"muted": to}, now, all_entry=write)
+
+
+def _plan_room(op: dict, now: float) -> dict:
+    from claude_code_tts.roomvoice import room_sessions
 
     room, on = op.get("room"), op.get("on")
     if not isinstance(room, str) or not room or on not in (True, False):
         raise ValueError("room needs room (a name) and on true or false")
-    return {"found": set_room_voice_here(room, on, op.get("source"))}
+    sessions = room_sessions(room)
+    entries = {sid: session_entry(sid, not on, op.get("source"), now) for sid in sessions}
+    listed = _person_list() if sessions else None
+    after = None
+    if listed is not None:
+        mine = _listed_for(sessions, listed)
+        if on and not mine:
+            after = listed + [room]
+        elif not on:
+            after = [e for e in listed if e not in mine]
+    return _plan({"found": bool(sessions)}, now, entries=entries, before=listed, after=after)
 
 
-def _op_let(op: dict) -> dict:
-    from claude_code_tts.roomvoice import voice_on_for_here
+def _plan_let(op: dict, now: float) -> dict:
+    """Each room let through whose voice is off is turned on, and under a person's hold listed."""
+    from claude_code_tts.roomvoice import room_sessions
 
     rooms = [str(r) for r in op.get("rooms") or [] if isinstance(r, str)]
-    return {"turned_on": voice_on_for_here(rooms)}
+    raw = config_mod.load_raw_config()
+    listed = _person_list()
+    after = list(listed) if listed is not None else None
+    entries: dict = {}
+    turned = []
+    for room in dict.fromkeys(rooms):
+        sessions = room_sessions(room)
+        if not sessions or not any(resolve(s, raw, has_file=True) for s in sessions):
+            continue
+        for sid in sessions:
+            entries[sid] = session_entry(sid, False, None, now)
+        if after is not None and not _listed_for(sessions, after):
+            after.append(room)
+        turned.append(room)
+    return _plan({"turned_on": turned}, now, entries=entries, before=listed, after=after)
 
 
-def _op_off_list(op: dict) -> dict:
-    from claude_code_tts.roomvoice import take_off_the_list_here
+def _plan_off_list(op: dict, now: float) -> dict:
+    sids = [str(s) for s in op.get("sessions") or []]
+    listed = _person_list()
+    gone = _listed_for(sids, listed) if listed is not None else []
+    after = [e for e in listed if e not in gone] if listed is not None else None
+    return _plan({"off_list": gone}, now, before=listed, after=after)
 
-    return {"off_list": take_off_the_list_here([str(s) for s in op.get("sessions") or []])}
 
-
-def _op_inherit(op: dict) -> dict:
+def _plan_inherit(op: dict, now: float) -> dict:
     sid, src = str(op.get("session") or ""), str(op.get("from") or "")
     if not (valid_session(sid) and valid_session(src)):
         raise ValueError("inherit needs session and from (ids)")
-    if entry(sid) is not None:
-        return {"inherited": False}
     e = entry(src)
-    if e is None:
-        return {"inherited": False}
-    atomic_write_json(MUTES_DIR / f"{sid}.json", {**e, "at": time.time()})
-    return {"inherited": True}
+    if entry(sid) is not None or e is None:
+        return _plan({"inherited": False}, now)
+    return _plan({"inherited": True}, now, entries={sid: {**e, "at": now}})
 
 
 OPS = {
-    "session": _op_session,
-    "all": _op_all,
-    "toggle_all": _op_toggle_all,
-    "room": _op_room,
-    "let": _op_let,
-    "off_list": _op_off_list,
-    "inherit": _op_inherit,
+    "session": _plan_session,
+    "all": _plan_all,
+    "toggle_all": _plan_toggle_all,
+    "room": _plan_room,
+    "let": _plan_let,
+    "off_list": _plan_off_list,
+    "inherit": _plan_inherit,
 }
 
 
-def apply(op: dict, *, where: str = "here") -> dict:
+def _newer(path: Path, at: float) -> bool:
+    cur = _read_json(path)
+    stamp = cur.get("at") if cur is not None else None
+    return isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and stamp > at
+
+
+def _execute(plan: dict, *, replay: bool) -> None:
+    """Make a plan's writes. A replay skips an entry written since the plan, and a list another writer moved."""
+    from claude_code_tts.state import write_playback_state
+
+    at = float(plan.get("at") or 0)
+    if plan.get("all") is not None and not (replay and _newer(MUTES_DIR / f"{ALL}.json", at)):
+        _write_all_entry(plan["all"])
+    for sid, data in (plan.get("entries") or {}).items():
+        if not (valid_session(sid) and isinstance(data, dict) and data.get("muted") in (True, False, None)):
+            continue
+        if not (replay and _newer(MUTES_DIR / f"{sid}.json", at)):
+            _write_entry(sid, data)
+    move = plan.get("list")
+    if move and (not replay or _list_untouched_since(at, move["before"])):
+        write_playback_state(let_through=list(move["after"]))
+
+
+def _list_untouched_since(at: float, before: list[str]) -> bool:
+    """Whether the let-through list is as the plan found it and nobody wrote it since (state.py's let_through_at).
+
+    A later writer that put it back as it was (a mute after a let) also wrote it, so a replay leaves it.
+    """
+    from claude_code_tts.state import read_playback_state
+
+    stamp = read_playback_state().get("let_through_at")
+    written_since = isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and stamp > at
+    return not written_since and _person_list() == before
+
+
+def apply(op: dict, *, where: str = "here", journal: Path | None = None) -> dict:
     """Run one operation under the voice lock; its outcome. Never raises for a bad operation.
 
-    Outcome: id, op, ok (applied), where ("here" or "daemon"), at, and result or reason.
+    Outcome: id, op, ok (applied), where ("here" or "daemon"), at, and result or reason. With a
+    journal (the operation's file in voice-ops/), the plan is written into it before any write,
+    and an operation whose file already holds a plan is replayed from it.
     """
     op_id = str(op.get("id") or uuid.uuid4().hex)
     name = op.get("op")
     out: dict = {"id": op_id, "op": name, "ok": False, "where": where}
-    fn = OPS.get(name) if isinstance(name, str) else None
-    if fn is None:
+    planner = OPS.get(name) if isinstance(name, str) else None
+    if planner is None:
         out["reason"] = f"not an operation this store accepts: {name!r}"
     else:
         try:
             with config_mod.voice_lock(LOCK_TIMEOUT_S):
                 migrate_once()
-                out["result"] = fn(op)
+                saved = op.get("plan")
+                if journal is not None and isinstance(saved, dict):
+                    _execute(saved, replay=True)
+                    out["result"] = saved["result"]
+                else:
+                    plan = planner(op, time.time())
+                    if journal is not None:
+                        atomic_write_json(journal, {**op, "plan": plan})
+                    _execute(plan, replay=False)
+                    out["result"] = plan["result"]
                 out["ok"] = True
         except TimeoutError as e:
             out["reason"] = f"voice lock: {e}"
@@ -416,12 +552,23 @@ def on_daemon_host() -> bool:
 
 
 def queue(op: dict) -> str:
-    """Write an operation for the daemon to apply; its id."""
+    """Write an operation for the daemon to apply; its id. A plan is the daemon's to write, never the caller's."""
     if op.get("op") not in OPS:
         raise ValueError(f"not an operation this store accepts: {op.get('op')!r}")
     op_id = str(op.get("id") or uuid.uuid4().hex)
-    atomic_write_json(OPS_DIR / f"{time.time():.6f}-{op_id}.json", {**op, "id": op_id, "queued_at": time.time()})
+    body = {k: v for k, v in op.items() if k != "plan"}
+    atomic_write_json(OPS_DIR / f"{time.time():.6f}-{op_id}.json", {**body, "id": op_id, "queued_at": time.time()})
     return op_id
+
+
+def record_outcome(op_id: str, out: dict) -> None:
+    """Write an operation's outcome, after it was applied and before its file is removed.
+
+    A daemon that dies between the apply and this write leaves the operation queued, and the
+    next pass applies the same id again; every operation is written to give the same state and
+    the same outcome the second time (tests/test_mutes.py, the crash window).
+    """
+    atomic_write_json(_done_dir() / f"{op_id}.json", out)
 
 
 def outcome_of(op_id: str) -> dict | None:
@@ -479,13 +626,13 @@ def apply_queued(log=None) -> list[dict]:
         if outcome_of(op_id) is not None:
             path.unlink(missing_ok=True)
             continue
-        out = apply(op, where="daemon") if op else {
+        out = apply(op, where="daemon", journal=path) if op else {
             "id": op_id, "op": None, "ok": False, "where": "daemon", "at": time.time(),
             "reason": "unreadable operation file",
         }
         if not out["ok"] and str(out.get("reason", "")).startswith("voice lock:"):
             continue  # held by another writer: tried again on the next pass
-        atomic_write_json(done_dir / f"{op_id}.json", out)
+        record_outcome(op_id, out)
         path.unlink(missing_ok=True)
         outcomes.append(out)
         if log is not None:

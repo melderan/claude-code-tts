@@ -313,6 +313,13 @@ page would turn jmo's voice back on.
   before it reads the speech queue, on every loop pass and at its start before anything plays,
   and the caller waits for the outcome. So no mute, from anywhere, lands between this route's
   compare and its write.
+- A queued operation is planned whole before anything is written: every entry it writes,
+  stamped with the plan's time, the let-through list before and after, and its outcome. The
+  plan goes into the operation's file first. A daemon that dies before the outcome replays the
+  saved plan at its next pass: an entry written since is skipped, the list moves only if nobody
+  wrote it since (`let_through_at` in playback.json), and the outcome is the plan's. The menu's
+  global toggle carries the state its caller read and asks for the opposite, so a replay or a
+  retry never flips it back (9.100.1, codex-tts).
 - A mute lives in `~/.claude-tts/mutes.d/`, which no other writer touches: before 9.100.0 a
   `claude-tts speed` or `pronounce` that read its file before a mute could write the unmuted copy
   back. The daemon also reads the mute when a reply is about to play, so a stale write to

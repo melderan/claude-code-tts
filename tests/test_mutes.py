@@ -163,6 +163,127 @@ def test_a_retried_operation_is_applied_once_and_answered_with_the_first_outcome
     assert not list(mutes.OPS_DIR.glob("*.json")), "the duplicate file is removed"
 
 
+class _Crash(BaseException):
+    """The daemon dying: not an Exception, so nothing on the way out catches it."""
+
+
+def _crash_after_apply(monkeypatch) -> tuple[dict, object]:
+    """The next outcome write dies after the operation was applied: what it was about to write, and the real writer."""
+    seen: dict = {}
+    real = mutes.record_outcome
+
+    def dying(op_id: str, out: dict) -> None:
+        seen.update(out)
+        raise _Crash
+
+    monkeypatch.setattr(mutes, "record_outcome", dying)
+    return seen, real
+
+
+def _store() -> dict:
+    """mutes.d and the hold's list as written, the times aside."""
+    snap = {
+        p.name: {k: v for k, v in json.loads(p.read_text()).items() if k != "at"}
+        for p in sorted(mutes.MUTES_DIR.glob("*.json"))
+    }
+    snap["let_through"] = read_playback_state().get("let_through")
+    return snap
+
+
+def test_a_toggle_replayed_after_a_crash_before_its_outcome_does_not_flip_back(home, monkeypatch):
+    """codex-tts, 12-05 (849f): the daemon dies between the global mute's write and its outcome."""
+    _elsewhere(monkeypatch)
+    op = mutes.toggle_all_op()
+    assert op == {"op": "toggle_all", "from": False, "to": True}
+    op_id = mutes.queue({**op, "id": "toggle-1"})
+    seen, real = _crash_after_apply(monkeypatch)
+    with pytest.raises(_Crash):
+        mutes.apply_queued()
+    assert mutes.all_state()["muted"] is True and mutes.outcome_of(op_id) is None, "applied, no outcome"
+    monkeypatch.setattr(mutes, "record_outcome", real)  # the daemon starts again
+    [replayed] = mutes.apply_queued()
+    assert replayed["id"] == op_id and replayed["ok"] and replayed["result"] == seen["result"] == {"muted": True}
+    assert mutes.all_state()["muted"] is True, "not flipped back"
+    assert not list(mutes.OPS_DIR.glob("*.json"))
+
+
+def test_a_timed_out_toggle_retried_from_the_same_read_flips_once(home, monkeypatch):
+    """A caller whose wait ended retries with a new id; both carry the state it read, so the second does nothing."""
+    _elsewhere(monkeypatch)
+    op = mutes.toggle_all_op()
+    first = mutes.run(op, wait_s=0)
+    second = mutes.run(op, wait_s=0)
+    assert first["queued"] and second["queued"] and first["id"] != second["id"]
+    outs = mutes.apply_queued()
+    assert [o["ok"] for o in outs] == [True, True] and [o["result"] for o in outs] == [{"muted": True}] * 2
+    assert mutes.all_state()["muted"] is True
+
+
+def test_a_toggle_read_before_another_mute_ends_where_its_caller_asked(home):
+    op = mutes.toggle_all_op()  # the menu read "on" and asks for muted
+    assert mutes.run({"op": "all", "muted": True})["ok"]  # `mute --all` lands first
+    before = (mutes.MUTES_DIR / f"{mutes.ALL}.json").read_text()
+    assert mutes.run(op)["result"] == {"muted": True}, "not flipped back to on"
+    assert (mutes.MUTES_DIR / f"{mutes.ALL}.json").read_text() == before, "nothing written"
+    for bad in ({"op": "toggle_all"}, {"op": "toggle_all", "from": True, "to": True}):
+        assert mutes.run(bad)["ok"] is False, f"refused: {bad}"
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        {"op": "session", "sessions": [ROOM], "muted": True, "source": {"command": "first"}},
+        {"op": "session", "sessions": [ROOM], "muted": False},
+        {"op": "all", "muted": True, "source": {"command": "all"}},
+        {"op": "all", "muted": False},
+        {"op": "room", "room": "notes", "on": False, "source": {"command": "room"}},
+        {"op": "room", "room": "notes", "on": True},
+        {"op": "let", "rooms": ["notes"]},
+        {"op": "off_list", "sessions": [ROOM]},
+        {"op": "inherit", "session": "alice--claude--rebuilt", "from": OTHER},
+        {"op": "toggle_all", "from": False, "to": True},
+    ],
+    ids=lambda op: f"{op['op']}-{op.get('muted', op.get('on', ''))}",
+)
+def test_every_operation_replayed_after_a_crash_gives_the_same_state_and_outcome(home, monkeypatch, op):
+    """The crash window for each operation: applied, the outcome never written, the same id applied again."""
+    mutes.write_session(OTHER, True, {"command": "earlier"})
+    mutes.write_session(ROOM, OTHER == ROOM)
+    write_playback_state(paused=True, paused_by="user", let_through=["notes", "widgets"])
+    _elsewhere(monkeypatch)
+    op_id = mutes.queue({**op, "id": "crash-1"})
+    seen, real = _crash_after_apply(monkeypatch)
+    with pytest.raises(_Crash):
+        mutes.apply_queued()
+    after_crash = _store()
+    assert mutes.outcome_of(op_id) is None and list(mutes.OPS_DIR.glob("*.json")), "applied, still queued"
+    monkeypatch.setattr(mutes, "record_outcome", real)  # the daemon starts again
+    [replayed] = mutes.apply_queued()
+    assert replayed["ok"] is seen["ok"] is True
+    assert replayed["result"] == seen["result"]
+    assert _store() == after_crash
+    assert mutes.outcome_of(op_id) == replayed
+
+
+def test_a_replay_never_writes_over_a_mute_made_after_its_plan(home, monkeypatch):
+    """A sandbox's unmute is applied, the daemon dies before the outcome, JMO mutes on the Mac, the daemon restarts."""
+    mutes.write_session(ROOM, True, {"command": "earlier"})
+    write_playback_state(paused=True, paused_by="user", let_through=["widgets"])
+    _elsewhere(monkeypatch)
+    op_id = mutes.queue({"op": "room", "room": "notes", "on": True, "id": "unmute-1"})
+    seen, real = _crash_after_apply(monkeypatch)
+    with pytest.raises(_Crash):
+        mutes.apply_queued()
+    assert mutes.resolve(ROOM) is False and read_playback_state()["let_through"] == ["widgets", "notes"]
+    mutes.HOST_FILE.write_text(json.dumps({"host_id": mutes.host_id()}))  # on the Mac, while no daemon runs
+    assert mutes.run({"op": "room", "room": "notes", "on": False, "source": {"command": "jmo"}})["ok"]
+    monkeypatch.setattr(mutes, "record_outcome", real)
+    [replayed] = mutes.apply_queued()
+    assert replayed["id"] == op_id and replayed["result"] == seen["result"]
+    assert mutes.resolve(ROOM) is True and mutes.session_origin(ROOM) == {"command": "jmo"}, "the later mute stands"
+    assert read_playback_state()["let_through"] == ["widgets"], "the list the later mute left"
+
+
 def test_an_operation_not_on_the_list_is_refused_with_its_reason(home, monkeypatch):
     with pytest.raises(ValueError):
         mutes.run({"op": "speed", "value": 2})

@@ -1634,7 +1634,7 @@ def toggle_global_mute() -> bool:
     """
     from claude_code_tts import mutes
 
-    out = mutes.run({"op": "toggle_all"})
+    out = mutes.run(mutes.toggle_all_op())  # carries the state read now, so a replay never flips it back
     if not out.get("ok"):
         raise RuntimeError(f"global mute not changed: {out.get('reason')}")
     return bool(out["result"]["muted"])
