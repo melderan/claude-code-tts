@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import socket
 import subprocess
@@ -289,10 +290,18 @@ def migrate_once() -> bool:
 # empty), and a write made on the Mac between the crash and the replay was written over.
 #
 # So an operation is a plan first: every entry it will write, stamped with the plan's time, the
-# let-through list before and after, and the outcome. Away from the daemon the plan is written
-# into the operation's file before anything else is (write ahead). A replay executes the saved
-# plan: an entry written since the plan's time is skipped, the list moves only if it is still
-# what the plan found, and the outcome is the plan's.
+# let-through list before and after, and the outcome. The plan is written into a file in
+# voice-ops/ before anything else is (write ahead): the operation's own file for one the daemon
+# applies, a new one for one run here, removed once its writes are made. A replay executes the
+# saved plan: an entry written since the plan's time is skipped, the list moves only if it is
+# still what the plan found, and the outcome is the plan's.
+#
+# codex-tts, 12-05 (9f06): a write that failed after earlier writes of the same plan had landed
+# (a full disk, the mount gone) was a final failed outcome, and its file was removed: the store
+# kept half a room's mute and nothing could finish it. Run here, there was no saved plan at all.
+# Now a plan whose writes began is never given up: its file stays, the outcome says retry, and
+# the daemon executes the same plan again on a later pass, backing off, until every write is
+# made; only then is its outcome written, the plan's own.
 
 
 def _person_list() -> list[str] | None:
@@ -477,12 +486,47 @@ def _list_untouched_since(at: float, before: list[str]) -> bool:
     return not written_since and _person_list() == before
 
 
+class _Partial(Exception):
+    """A saved plan's writes began and did not all land: the plan stays saved, to be executed again."""
+
+
+def _op_file(op_id: str) -> Path:
+    return OPS_DIR / f"{time.time():.6f}-{op_id}.json"
+
+
+def _checked_plan(plan: object) -> dict:
+    """A saved plan in the shape _plan makes, else ValueError: voice-ops/ is on a mount other writers reach."""
+
+    def names(v: object) -> bool:
+        return isinstance(v, list) and all(isinstance(s, str) for s in v)
+
+    if not isinstance(plan, dict):
+        raise ValueError("saved plan unreadable: not an object")
+    at, g, move = plan.get("at"), plan.get("all"), plan.get("list")
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        raise ValueError("saved plan unreadable: no time")
+    if not isinstance(plan.get("result"), dict) or not isinstance(plan.get("entries", {}), dict):
+        raise ValueError("saved plan unreadable: no result or entries")
+    if g is not None and not (isinstance(g, dict) and g.get("muted") in (True, False)
+                              and g.get("default_muted") in (True, False)):
+        raise ValueError("saved plan unreadable: the global entry")
+    if move is not None and not (isinstance(move, dict) and names(move.get("before")) and names(move.get("after"))):
+        raise ValueError("saved plan unreadable: the list move")
+    return plan
+
+
 def apply(op: dict, *, where: str = "here", journal: Path | None = None) -> dict:
     """Run one operation under the voice lock; its outcome. Never raises for a bad operation.
 
-    Outcome: id, op, ok (applied), where ("here" or "daemon"), at, and result or reason. With a
-    journal (the operation's file in voice-ops/), the plan is written into it before any write,
-    and an operation whose file already holds a plan is replayed from it.
+    Outcome: id, op, ok (applied), where ("here" or "daemon"), at, and result or reason. The plan
+    is saved before its first write: into journal (the operation's file in voice-ops/) for one the
+    daemon applies, which replays a plan already saved there; into a new file in voice-ops/ for
+    one run here, removed once its writes are made.
+
+    retry True: not applied yet, and not given up. Writes that failed after the plan's writes
+    began leave the plan saved for the daemon to execute again (partial True; run here, also
+    queued True); a failure before any write of the plan (journal only) leaves the operation
+    queued as it was. skip True (journal only): another pass finished it, nothing done here.
     """
     op_id = str(op.get("id") or uuid.uuid4().hex)
     name = op.get("op")
@@ -490,25 +534,55 @@ def apply(op: dict, *, where: str = "here", journal: Path | None = None) -> dict
     planner = OPS.get(name) if isinstance(name, str) else None
     if planner is None:
         out["reason"] = f"not an operation this store accepts: {name!r}"
-    else:
-        try:
-            with config_mod.voice_lock(LOCK_TIMEOUT_S):
-                migrate_once()
-                saved = op.get("plan")
-                if journal is not None and isinstance(saved, dict):
-                    _execute(saved, replay=True)
-                    out["result"] = saved["result"]
-                else:
-                    plan = planner(op, time.time())
-                    if journal is not None:
-                        atomic_write_json(journal, {**op, "plan": plan})
-                    _execute(plan, replay=False)
-                    out["result"] = plan["result"]
-                out["ok"] = True
-        except TimeoutError as e:
-            out["reason"] = f"voice lock: {e}"
-        except (ValueError, OSError) as e:
-            out["reason"] = str(e)
+        out["at"] = time.time()
+        return out
+    queued_file = journal is not None
+    own = began = False
+    try:
+        with config_mod.voice_lock(LOCK_TIMEOUT_S):
+            if journal is not None:  # read again under the lock: a run here may have finished it
+                if outcome_of(op_id) is not None or not journal.exists():
+                    return {**out, "skip": True, "at": time.time()}
+                op = _read_json(journal) or op
+            migrate_once()
+            saved = op.get("plan") if journal is not None else None
+            if saved is not None:
+                plan, replay = _checked_plan(saved), True
+            else:
+                plan, replay = planner(op, time.time()), False
+                body = {k: v for k, v in op.items() if k != "plan"}
+                own = journal is None
+                target = _op_file(op_id) if journal is None else journal
+                atomic_write_json(target, {**body, "id": op_id, "plan": plan})
+                if own:
+                    journal = target
+            began = True
+            try:
+                _execute(plan, replay=replay)
+            except Exception as e:  # noqa: BLE001  the plan is saved; whatever stopped it, it is finished later
+                raise _Partial(f"{type(e).__name__}: {e}") from e
+            out["result"] = plan["result"]
+            out["ok"] = True
+            if own and journal is not None:
+                try:
+                    journal.unlink()
+                except OSError:
+                    pass  # the daemon replays it: the same writes, each skipped where a later one landed
+    except TimeoutError as e:
+        out["reason"] = f"voice lock: {e}"
+    except _Partial as e:
+        out.update(retry=True, partial=True)
+        if own:
+            out["queued"] = True
+            out["reason"] = f"applied in part ({e}); the daemon finishes it from its saved plan"
+        else:
+            out["reason"] = f"applied in part ({e}); kept to finish from its saved plan"
+    except ValueError as e:
+        out["reason"] = str(e)
+    except OSError as e:
+        out["reason"] = str(e)
+        if queued_file and not began:
+            out["retry"] = True  # nothing of the plan was written: the operation stays queued
     out["at"] = time.time()
     return out
 
@@ -593,11 +667,44 @@ def run(op: dict, *, wait_s: float = WAIT_S) -> dict:
         if done is not None:
             return done
         if time.monotonic() >= deadline:
-            return {
-                "id": op_id, "op": op.get("op"), "ok": False, "queued": True, "where": "daemon",
-                "reason": f"queued; the daemon has not applied it after {wait_s:g}s (is it running?)",
-            }
+            note = _pending_note(op_id) or {}
+            reason = f"queued; the daemon has not applied it after {wait_s:g}s (is it running?)"
+            if note.get("tries"):
+                reason = (f"queued; the daemon applied it in part and retries from its saved plan "
+                          f"(try {note['tries']}: {note.get('last_error')})")
+            return {"id": op_id, "op": op.get("op"), "ok": False, "queued": True, "where": "daemon", "reason": reason}
         time.sleep(0.05)  # sleep-ok: polling for the daemon's outcome file
+
+
+# A queued operation that failed in part (apply's retry): its failed tries and when the next is due
+# (monotonic). The daemon's memory only; a restarted daemon tries each at once, then backs off again.
+_RETRY: dict[str, tuple[int, float]] = {}
+RETRY_MAX_S = 60.0
+
+
+def _retry_delay(tries: int) -> float:
+    """0.5 s doubling to RETRY_MAX_S, jittered down by up to half, so a failing disk is not hammered each pass."""
+    return min(RETRY_MAX_S, 0.5 * 2 ** (tries - 1)) * random.uniform(0.5, 1.0)
+
+
+def _note_try(path: Path, tries: int, reason: str) -> None:
+    """Write the failed try into the operation's file beside its plan, for a caller waiting on it. Best effort."""
+    data = _read_json(path)
+    if data is None:
+        return
+    try:
+        atomic_write_json(path, {**data, "tries": tries, "last_error": reason, "last_try_at": time.time()})
+    except OSError:
+        pass
+
+
+def _pending_note(op_id: str) -> dict | None:
+    """The queued file of an operation, when one is there: its failed tries, if any."""
+    try:
+        files = sorted(OPS_DIR.glob(f"*-{op_id}.json"))
+    except OSError:
+        return None
+    return _read_json(files[-1]) if files else None
 
 
 def apply_queued(log=None) -> list[dict]:
@@ -605,8 +712,11 @@ def apply_queued(log=None) -> list[dict]:
 
     Before each read of the speech queue and at start, so nothing plays past a mute asked for
     earlier. An id that already has an outcome (a retry) is not applied again. A lock held past
-    its timeout leaves the operation queued for the next pass. Also migrates once, and prunes
-    outcomes older than DONE_KEEP_S.
+    its timeout leaves the operation queued for the next pass. One whose writes failed in part
+    (or whose plan could not be saved) stays queued with its plan, gets no outcome, and is tried
+    again once its backoff (_retry_delay) is due; its failed tries are written into its file.
+    The operation files a run here leaves (it failed in part, or died) are finished the same way.
+    Also migrates once, and prunes outcomes older than DONE_KEEP_S.
     """
     done_dir = _done_dir()
     outcomes = []
@@ -626,17 +736,34 @@ def apply_queued(log=None) -> list[dict]:
         if outcome_of(op_id) is not None:
             path.unlink(missing_ok=True)
             continue
+        if time.monotonic() < _RETRY.get(op_id, (0, 0.0))[1]:
+            continue  # failed in part on an earlier pass; its next try is not due
         out = apply(op, where="daemon", journal=path) if op else {
             "id": op_id, "op": None, "ok": False, "where": "daemon", "at": time.time(),
             "reason": "unreadable operation file",
         }
+        if out.get("skip"):
+            path.unlink(missing_ok=True)  # finished by a run here, or by an earlier pass
+            _RETRY.pop(op_id, None)
+            continue
         if not out["ok"] and str(out.get("reason", "")).startswith("voice lock:"):
             continue  # held by another writer: tried again on the next pass
+        if out.get("retry"):
+            tries = _RETRY.get(op_id, (0, 0.0))[0] + 1
+            _RETRY[op_id] = (tries, time.monotonic() + _retry_delay(tries))
+            _note_try(path, tries, str(out.get("reason")))
+            if log is not None and tries & (tries - 1) == 0:  # tries 1, 2, 4, 8...: the log stays bounded
+                log(f"Voice op {out['op']} {op_id[:8]} not finished (try {tries}), kept: {out.get('reason')}")
+            continue
+        _RETRY.pop(op_id, None)
         record_outcome(op_id, out)
         path.unlink(missing_ok=True)
         outcomes.append(out)
         if log is not None:
             log(f"Voice op {out['op']} {op_id[:8]}: {'applied' if out['ok'] else 'not applied: ' + str(out.get('reason'))}")
+    listed = {p.stem.split("-", 1)[-1] for p in pending}
+    for gone in [k for k in _RETRY if k not in listed]:
+        _RETRY.pop(gone, None)  # its file was removed by hand: nothing left to retry
     now = time.time()
     try:
         for old in done_dir.glob("*.json"):

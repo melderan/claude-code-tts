@@ -35,6 +35,7 @@ def home(tmp_path, monkeypatch):
     for sid in (ROOM, OTHER):
         (sessions / f"{sid}.json").write_text(json.dumps({"persona": "claude-chill"}))
     monkeypatch.setattr(config_mod, "TTS_SESSIONS_DIR", sessions)
+    monkeypatch.setattr(mutes, "_RETRY", {}, raising=False)  # the daemon's memory of failed tries starts empty
     config_mod.save_raw_config({"mode": "queue", "muted": False, "default_muted": False})
     return sessions
 
@@ -282,6 +283,174 @@ def test_a_replay_never_writes_over_a_mute_made_after_its_plan(home, monkeypatch
     assert replayed["id"] == op_id and replayed["result"] == seen["result"]
     assert mutes.resolve(ROOM) is True and mutes.session_origin(ROOM) == {"command": "jmo"}, "the later mute stands"
     assert read_playback_state()["let_through"] == ["widgets"], "the list the later mute left"
+
+
+# --- A plan whose writes fail part way (codex-tts 9f06): never given up, never reported done ---
+
+
+def _fail_session_writes(monkeypatch, *, after: int) -> dict:
+    """The disk refuses every mutes.d session entry write after the first `after` (ENOSPC); what landed and what failed."""
+    real = mutes.atomic_write_json
+    seen: dict = {"landed": [], "failed": 0, "on": True}
+
+    def writer(path, data):
+        if seen["on"] and path.parent == mutes.MUTES_DIR and path.stem != mutes.ALL:
+            if len(seen["landed"]) >= after:
+                seen["failed"] += 1
+                raise OSError(28, "No space left on device")
+            seen["landed"].append(path.stem)
+        return real(path, data)
+
+    monkeypatch.setattr(mutes, "atomic_write_json", writer)
+    return seen
+
+
+# What MUTE_ALL's plan leaves from _start_state, every write made: what a finished retry must equal.
+MUTED_ALL_STORE = {
+    f"{mutes.ALL}.json": {"muted": True, "default_muted": True},
+    f"{ROOM}.json": {"muted": True, "muted_from": {"command": "mute --all"}},
+    f"{OTHER}.json": {"muted": True, "muted_from": {"command": "mute --all"}},
+    "let_through": None,  # an empty list is written as no list (state.py)
+}
+
+
+def _due_now(op_id: str) -> None:
+    """The failed operation's next try is due now, instead of after its backoff."""
+    mutes._RETRY[op_id] = (mutes._RETRY[op_id][0], 0.0)
+
+
+def _start_state() -> None:
+    mutes.write_session(OTHER, False)
+    mutes.write_session(ROOM, False)
+    write_playback_state(paused=True, paused_by="user", let_through=["notes", "widgets"])
+
+
+MUTE_ALL = {"op": "all", "muted": True, "source": {"command": "mute --all"}}
+
+
+def test_a_queued_plan_that_fails_after_a_write_landed_is_kept_and_finished_with_its_planned_outcome(
+    home, monkeypatch
+):
+    _start_state()
+    _elsewhere(monkeypatch)
+    fault = _fail_session_writes(monkeypatch, after=1)
+    real_queue, passes = mutes.queue, []
+
+    def queue_then_a_daemon_pass(op: dict) -> str:  # the daemon's pass lands inside the caller's wait
+        op_id = real_queue(op)
+        passes.append(mutes.apply_queued())
+        return op_id
+
+    monkeypatch.setattr(mutes, "queue", queue_then_a_daemon_pass)
+    waiting = mutes.run(MUTE_ALL, wait_s=0)
+    op_id = waiting["id"]
+    assert passes == [[]], "no outcome: not done, not given up"
+    assert waiting["ok"] is False and waiting["queued"], waiting
+    assert waiting["reason"].startswith("queued; the daemon applied it in part and retries from its saved plan (try 1:")
+    assert len(fault["landed"]) == 1 and fault["failed"] == 1, "one session entry landed, the next was refused"
+    assert mutes.all_state()["muted"] is True, "the global entry landed before the failure"
+    assert mutes.outcome_of(op_id) is None
+    [kept] = list(mutes.OPS_DIR.glob("*.json"))
+    saved = json.loads(kept.read_text())
+    assert saved["plan"]["result"] == {"sessions": 2, "off_list": ["notes", "widgets"]}
+    assert saved["tries"] == 1 and "No space left" in saved["last_error"]
+    assert read_playback_state()["let_through"] == ["notes", "widgets"], "the list moves last; not yet"
+
+    fault["on"] = False  # the disk has room again
+    _due_now(op_id)
+    [done] = mutes.apply_queued()
+    assert done["id"] == op_id and done["ok"] and done["result"] == saved["plan"]["result"]
+    assert mutes.outcome_of(op_id) == done and not list(mutes.OPS_DIR.glob("*.json"))
+    assert _store() == MUTED_ALL_STORE, "the state the plan makes with no fault"
+
+
+def test_a_plan_that_keeps_failing_is_never_reported_done_and_backs_off(home, monkeypatch):
+    _start_state()
+    _elsewhere(monkeypatch)
+    op_id = mutes.queue({**MUTE_ALL, "id": "partial-2"})
+    _fail_session_writes(monkeypatch, after=1)
+    lines: list[str] = []
+    assert mutes.apply_queued(log=lines.append) == []
+    assert mutes.apply_queued(log=lines.append) == [], "the next try is not due yet: skipped, no write"
+    assert mutes._RETRY[op_id][0] == 1
+    monkeypatch.setattr(mutes, "_retry_delay", lambda tries: 0.0)
+    _due_now(op_id)
+    for _ in range(6):
+        assert mutes.apply_queued(log=lines.append) == []
+    assert mutes._RETRY[op_id][0] == 7 and mutes.outcome_of(op_id) is None
+    assert json.loads(next(mutes.OPS_DIR.glob("*.json")).read_text())["tries"] == 7
+    assert [ln.split("(try ")[1].split(")")[0] for ln in lines] == ["1", "2", "4"], "logged at 1, 2, 4: bounded"
+    assert all("not finished" in ln for ln in lines) and not any("applied" in ln.split(":")[0] for ln in lines)
+
+
+def test_the_backoff_doubles_to_a_minute_and_is_jittered():
+    for tries, top in ((1, 0.5), (2, 1.0), (3, 2.0), (8, 60.0), (40, 60.0)):
+        d = mutes._retry_delay(tries)
+        assert top / 2 <= d <= top, (tries, d)
+
+
+def test_a_plan_run_here_that_fails_part_way_is_saved_for_the_daemon_and_says_so(home, monkeypatch):
+    """On the daemon's machine there was no saved plan at all: now one is written ahead and the daemon finishes it."""
+    _start_state()
+    fault = _fail_session_writes(monkeypatch, after=1)
+    out = mutes.run(MUTE_ALL)
+    assert out["ok"] is False and out["retry"] and out["partial"] and out["queued"], out
+    assert "the daemon finishes it" in out["reason"] and mutes.outcome_of(out["id"]) is None
+    [kept] = list(mutes.OPS_DIR.glob("*.json"))
+    planned = json.loads(kept.read_text())["plan"]["result"]
+
+    fault["on"] = False
+    [done] = mutes.apply_queued()
+    assert done["id"] == out["id"] and done["ok"] and done["result"] == planned
+    assert not list(mutes.OPS_DIR.glob("*.json"))
+    assert _store() == MUTED_ALL_STORE
+
+
+def test_a_finished_retry_never_writes_over_a_mute_made_after_its_plan(home, monkeypatch):
+    """The plan unmutes both sessions; JMO mutes one on the Mac while the disk is full for it; the retry leaves his mute."""
+    mutes.write_session(ROOM, True, {"command": "earlier"})
+    mutes.write_session(OTHER, True, {"command": "earlier"})
+    _elsewhere(monkeypatch)
+    op_id = mutes.queue({"op": "session", "sessions": [OTHER, ROOM], "muted": False, "id": "partial-3"})
+    fault = _fail_session_writes(monkeypatch, after=1)
+    assert mutes.apply_queued() == []
+    assert fault["landed"] == [OTHER] and mutes.resolve(OTHER) is False and mutes.resolve(ROOM) is True
+    fault["on"] = False
+    mutes.HOST_FILE.write_text(json.dumps({"host_id": mutes.host_id()}))  # on the Mac
+    assert mutes.run({"op": "session", "sessions": [ROOM], "muted": True, "source": {"command": "jmo"}})["ok"]
+    his = (mutes.MUTES_DIR / f"{ROOM}.json").read_bytes()
+    _due_now(op_id)
+    [done] = mutes.apply_queued()
+    assert done["id"] == op_id and done["ok"]
+    assert (mutes.MUTES_DIR / f"{ROOM}.json").read_bytes() == his, "the later mute's entry stands, untouched"
+    assert mutes.resolve(ROOM) is True and mutes.resolve(OTHER) is False
+
+
+def test_a_run_here_that_finishes_leaves_no_file_for_the_daemon(home):
+    assert mutes.run(MUTE_ALL)["ok"]
+    assert not list(mutes.OPS_DIR.glob("*.json")) and mutes.apply_queued() == []
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        "not a plan",
+        {"entries": {}, "result": {}},
+        {"at": 1.0, "entries": {}},
+        {"at": 1.0, "entries": {}, "result": {}, "all": {"muted": "yes"}},
+        {"at": 1.0, "entries": {}, "result": {}, "list": {"before": ["a"], "after": "everyone"}},
+    ],
+    ids=["shape", "no-time", "no-result", "global", "list"],
+)
+def test_a_saved_plan_in_another_shape_is_refused_and_writes_nothing(home, monkeypatch, plan):
+    """voice-ops/ is on a mount other writers reach: a saved plan is checked before it is executed."""
+    mutes.OPS_DIR.mkdir(parents=True, exist_ok=True)
+    (mutes.OPS_DIR / "1.0-planted.json").write_text(json.dumps({"op": "all", "muted": True, "id": "planted", "plan": plan}))
+    mutes.migrate_once()  # the migration's own write is not the plan's
+    before = _store()
+    [out] = mutes.apply_queued()
+    assert out["ok"] is False and "saved plan unreadable" in out["reason"]
+    assert _store() == before and not list(mutes.OPS_DIR.glob("*.json"))
 
 
 def test_an_operation_not_on_the_list_is_refused_with_its_reason(home, monkeypatch):
