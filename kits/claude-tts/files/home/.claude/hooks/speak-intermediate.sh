@@ -1,4 +1,5 @@
 #!/bin/bash
+export PATH="$HOME/.local/bin:$PATH"  # where uv tool install puts claude-tts; a hook may start with a PATH without it
 # PostToolUse: exec claude-tts speak --from-hook --hook-type post_tool_use, except where that CLI would speak nothing
 # and write nothing the skip would lose. Then this gate exits 0 and starts no Python. Each check names the cli.py line
 # it mirrors (HEAD, 9.92.1). A payload or state this shell cannot read plainly runs the CLI, as before. A parent hook

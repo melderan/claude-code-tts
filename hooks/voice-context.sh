@@ -1,4 +1,5 @@
 #!/bin/bash
+export PATH="$HOME/.local/bin:$PATH"  # where uv tool install puts claude-tts; a hook may start with a PATH without it
 # UserPromptSubmit: stdout joins the prompt as the voice context; exit 2 would block the prompt, so it never leaves.
 # This hook runs in step with every prompt, so it starts no Python when nothing was dictated lately (9.91.3): the
 # daemon writes the epoch second of its newest analysis to ~/.claude-tts/handy_last_dictation, and a marker older

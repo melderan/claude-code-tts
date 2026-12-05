@@ -576,7 +576,9 @@ def test_the_shim_never_prints_and_never_blocks_the_prompt(tmp_path, cli_body):
     fake = tmp_path / "claude-tts"
     fake.write_text(f"#!/bin/bash\n{cli_body}\n")
     fake.chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"}
+    # HOME too: the shim puts $HOME/.local/bin first on PATH (9.100.4), where the real claude-tts lives.
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"}
+    env.pop("BASH_ENV", None)  # a sandbox's persistent env file, sourced by every bash child, could reset PATH
     r = subprocess.run(["bash", str(SHIM)], input="{}", capture_output=True, text=True, env=env, timeout=10)
     assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
 
