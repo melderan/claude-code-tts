@@ -281,19 +281,29 @@ and its replies are kept for the reel. In the other direction, every mute takes 
 list. So under a person's hold a room on the list is never muted, and a page's let-through box
 and `claude-tts mute` are one bit.
 
-An old list must not turn a voice back on (9.98.1; codex-tts asked for it in its read of
-9.98.0). Say a page read the list, then someone ran `claude-tts mute --room jmo`, and then the
-page sent its whole list again. Without a check, the page would turn jmo's voice back on.
+An old list must not turn a voice back on (9.98.1 and 9.98.2; codex-tts asked for it in its
+reads of 9.98.0 and 9.98.1). Say a page read the list, then someone ran
+`claude-tts mute --room jmo`, and then the page sent its whole list again. Without a check, the
+page would turn jmo's voice back on.
 
-- Every `GET /pause` and `POST /pause` reply carries `let_rev`, a 16-character revision of
-  the person's hold and the rooms on its list. Order does not count.
-- A `POST /pause` that sends `let` together with the `let_rev` it last read is refused with
-  `409` when the list has changed since then. The reply is the list as it is now, with
-  `changed: false` and an `error`, and nothing is written. Read the list again, show it, and
-  let the person choose.
-- Every mute takes its room off the list, so a mute after the read always changes `let_rev`.
-- A `let` sent with no `let_rev` is written as in 9.98.0, with no check, so a page that has
-  not changed keeps working. A page that keeps a list it read earlier should send `let_rev`.
+- Every `GET /pause` and `POST /pause` reply carries `let_rev`, a 16-character revision. It
+  covers the person's hold, the rooms on its list and every session's mute (each session file's
+  `muted`, and `default_muted`). Order does not count, and any mute of any room moves it.
+- Only a `let` sent with the current `let_rev` can turn a voice on. When anything that
+  `let_rev` covers has moved since the page read it, the `POST` is refused with `409`. The
+  reply is the state as it is now, with `changed: false` and an `error`, and nothing is
+  written. Read again, show the person, and let them choose.
+- A `let` sent with no `let_rev` turns no voice on. A muted room it names is left off the list
+  (held and muted), and the reply lists it in `left_muted`. The daemon logs `Bridge left
+  <rooms> muted and off the list`. The rest of the list is written, so a page that has not
+  changed can still hold and let unmuted rooms through.
+- The compare and the write are one step. Every writer of a mute or of the list
+  (`claude-tts mute`, `mute --room`, `mute --all`, `unmute --all`, `voice`, `/voice`, this
+  route) takes the flock on `~/.claude-tts/voice.lock` first. On the daemon's machine no mute
+  can land between the check and the write. A writer that holds the lock past 5 s gives `503`,
+  and nothing is written. A mute sent from inside a sandbox reaches the lock file over the
+  sandbox's mount. flock is enforced inside one VM, but between a VM and the Mac it is not
+  proven yet.
 - `let_rev` that is not a string is `400`.
 
 While a click plays through a person's hold, `{}` and

@@ -4,13 +4,17 @@ Replaces all jq-based config loading from tts-lib.sh with native Python.
 Handles the session resolution chain: session.d file > project_personas > global config.
 """
 
+import fcntl
 import json
 import logging
 import os
 import re
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -255,6 +259,76 @@ def session_set(session_id: str, key: str, value: object) -> None:
     load_config(session_id)  # writes the card from the new state
 
 
+VOICE_LOCK_FILE = TTS_CONFIG_DIR / "voice.lock"
+VOICE_LOCK_TIMEOUT_S = 5.0
+_voice_rlock = threading.RLock()
+_voice_depth = threading.local()
+
+
+@contextmanager
+def voice_lock(timeout_s: float = VOICE_LOCK_TIMEOUT_S) -> Generator[None]:
+    """One writer at a time for every room's voice: the session mutes and the hold's let-through list.
+
+    A flock on ~/.claude-tts/voice.lock, so the CLI's mutes and the bridge's compare-and-write
+    (POST /pause let with let_rev) exclude each other across processes on the daemon's machine
+    (codex-tts, 12-05: a mute landing between the bridge's check and its write). Reentrant in one
+    thread: the bridge holds it while the room switch it calls takes it again. A holder that does
+    not let go within timeout_s raises TimeoutError; nothing is written then. Over a sandbox's
+    virtiofs mount flock holds inside one VM (spikes/virtiofs-locks, 2026-11-20); between the
+    guest and the Mac it is not proven.
+    """
+    with _voice_rlock:
+        depth = getattr(_voice_depth, "n", 0)
+        if depth:
+            _voice_depth.n = depth + 1
+            try:
+                yield
+            finally:
+                _voice_depth.n -= 1
+            return
+        VOICE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(VOICE_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"{VOICE_LOCK_FILE} held for over {timeout_s:g}s") from None
+                    time.sleep(0.01)  # sleep-ok: polling a lock another process holds
+            _voice_depth.n = 1
+            try:
+                yield
+            finally:
+                _voice_depth.n = 0
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def voice_marks() -> list[list[object]]:
+    """Every session's mute as written, sorted, and the global default: what a mute anywhere changes.
+
+    Part of the bridge's let_rev, so a page that read the list before any mute, of any room and
+    by any writer, holds a revision that no longer matches.
+    """
+    marks: list[list[object]] = [["*default", bool(load_raw_config().get("default_muted"))]]
+    try:
+        files = sorted(TTS_SESSIONS_DIR.glob("*.json"))
+    except OSError:
+        files = []
+    for sf in files:
+        try:
+            data = json.loads(sf.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and "muted" in data:
+            marks.append([sf.stem, data.get("muted") is True])
+    return marks
+
+
 def set_session_muted(session_id: str, muted: bool, source: dict | None = None) -> None:
     """Mute or unmute one session; a mute keeps who set it and when (`muted_from`), an unmute drops it.
 
@@ -264,7 +338,8 @@ def set_session_muted(session_id: str, muted: bool, source: dict | None = None) 
     write as the flag so the two never disagree. A mute over a session already muted keeps the
     first writer, so "since" is when the session went silent; an unmute removes the record.
     """
-    atomic_write_json(session_file(session_id), apply_mute(session_read(session_id), muted, source))
+    with voice_lock():
+        atomic_write_json(session_file(session_id), apply_mute(session_read(session_id), muted, source))
     load_config(session_id)  # writes the card from the new state
 
 

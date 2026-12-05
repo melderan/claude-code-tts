@@ -309,31 +309,30 @@ def cmd_mute(args: argparse.Namespace) -> None:
         return
 
     if getattr(args, "all", False):
-        config["default_muted"] = True
-        config["muted"] = True
-        save_raw_config(config)
-
-        from claude_code_tts.state import pause_source
+        from claude_code_tts.config import voice_lock
+        from claude_code_tts.state import pause_source, read_playback_state, write_playback_state
 
         source = pause_source("claude-tts mute --all")
         count = 0
-        if TTS_SESSIONS_DIR.is_dir():
-            for sf in TTS_SESSIONS_DIR.glob("*.json"):
-                try:
-                    data = json.loads(sf.read_text())
-                    atomic_write_json(sf, apply_mute(data, True, source))
-                    count += 1
-                except (json.JSONDecodeError, OSError):
-                    pass
+        with voice_lock():  # the mutes and the list move together (bridge let_rev, 9.98.1)
+            config["default_muted"] = True
+            config["muted"] = True
+            save_raw_config(config)
+            if TTS_SESSIONS_DIR.is_dir():
+                for sf in TTS_SESSIONS_DIR.glob("*.json"):
+                    try:
+                        data = json.loads(sf.read_text())
+                        atomic_write_json(sf, apply_mute(data, True, source))
+                        count += 1
+                    except (json.JSONDecodeError, OSError):
+                        pass
 
-        # Every room is muted, so a person's hold lets nobody through (roomvoice.py, 9.98.0).
-        from claude_code_tts.state import read_playback_state, write_playback_state
-
-        held = read_playback_state()
-        by_person = held.get("paused") and held.get("paused_by") == "user"
-        listed = list(held.get("let_through") or []) if by_person else []
-        if listed:
-            write_playback_state(let_through=[])
+            # Every room is muted, so a person's hold lets nobody through (roomvoice.py, 9.98.0).
+            held = read_playback_state()
+            by_person = held.get("paused") and held.get("paused_by") == "user"
+            listed = list(held.get("let_through") or []) if by_person else []
+            if listed:
+                write_playback_state(let_through=[])
         print(f"All sessions muted ({count} session files + global default).")
         if listed:
             print(f"Taken off the hold's let-through list: {', '.join(str(r) for r in listed)}")
@@ -343,12 +342,14 @@ def cmd_mute(args: argparse.Namespace) -> None:
         print("Use /tts-unmute to restore voice for a specific session.")
         return
 
+    from claude_code_tts.config import voice_lock
     from claude_code_tts.roomvoice import take_off_the_list
     from claude_code_tts.state import pause_source
 
     sid = get_session_id(for_write=True)
-    set_session_muted(sid, True, pause_source("claude-tts mute"))
-    gone = take_off_the_list([sid])  # a muted room is never on the let-through list (9.98.0)
+    with voice_lock():  # the mute and the list move together (bridge let_rev, 9.98.1)
+        set_session_muted(sid, True, pause_source("claude-tts mute"))
+        gone = take_off_the_list([sid])  # a muted room is never on the let-through list (9.98.0)
     print(f"Session muted: {sid}")
     if gone:
         print(f"Taken off the hold's let-through list: {', '.join(gone)}")
@@ -376,22 +377,25 @@ def cmd_unmute(args: argparse.Namespace) -> None:
         return
 
     if getattr(args, "all", False):
-        config = load_raw_config()
-        config["default_muted"] = False
-        config["muted"] = False
-        save_raw_config(config)
+        from claude_code_tts.config import voice_lock
+
         count = 0
-        if TTS_SESSIONS_DIR.is_dir():
-            for sf in TTS_SESSIONS_DIR.glob("*.json"):
-                try:
-                    data = json.loads(sf.read_text())
-                    if "muted" in data:
-                        del data["muted"]
-                        data.pop("muted_from", None)
-                        atomic_write_json(sf, data)
-                        count += 1
-                except (json.JSONDecodeError, OSError):
-                    pass
+        with voice_lock():
+            config = load_raw_config()
+            config["default_muted"] = False
+            config["muted"] = False
+            save_raw_config(config)
+            if TTS_SESSIONS_DIR.is_dir():
+                for sf in TTS_SESSIONS_DIR.glob("*.json"):
+                    try:
+                        data = json.loads(sf.read_text())
+                        if "muted" in data:
+                            del data["muted"]
+                            data.pop("muted_from", None)
+                            atomic_write_json(sf, data)
+                            count += 1
+                    except (json.JSONDecodeError, OSError):
+                        pass
         print(f"All sessions unmuted ({count} session flags cleared + global default).")
         print("")
         print("Every Claude session speaks, and new ones start speaking.")

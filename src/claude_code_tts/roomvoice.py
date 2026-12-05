@@ -128,15 +128,16 @@ def set_room_voice(
     sessions = room_sessions(room)
     if not sessions:
         return None
-    for sid in sessions:
-        config_mod.set_session_muted(sid, not on, source)
-    state = read_playback_state()
-    if state.get("paused") and state.get("paused_by") == "user":
-        listed = [str(r) for r in state.get("let_through") or []]
-        if on and not any(lets_through(s, listed) for s in sessions):
-            write_playback_state(let_through=listed + [room])
-        elif not on:
-            take_off_the_list(sessions)
+    with config_mod.voice_lock():  # the mutes and the list move together (bridge let_rev, 9.98.1)
+        for sid in sessions:
+            config_mod.set_session_muted(sid, not on, source)
+        state = read_playback_state()
+        if state.get("paused") and state.get("paused_by") == "user":
+            listed = [str(r) for r in state.get("let_through") or []]
+            if on and not any(lets_through(s, listed) for s in sessions):
+                write_playback_state(let_through=listed + [room])
+            elif not on:
+                take_off_the_list(sessions)
     return room_voice(room, daemon_up=daemon_up)
 
 
@@ -171,14 +172,15 @@ def take_off_the_list(session_ids: list[str]) -> list[str]:
     For every mute: a muted room on the list is the 12-02 case, a box that says heard over a
     silent room. Returns the entries removed; no hold, or nothing on the list for them, is [].
     """
-    state = read_playback_state()
-    if not (state.get("paused") and state.get("paused_by") == "user"):
-        return []
-    listed = [str(r) for r in state.get("let_through") or []]
-    gone = [e for e in listed if any(lets_through(s, [e]) for s in session_ids)]
-    if gone:
-        write_playback_state(let_through=[e for e in listed if e not in gone])
-    return gone
+    with config_mod.voice_lock():
+        state = read_playback_state()
+        if not (state.get("paused") and state.get("paused_by") == "user"):
+            return []
+        listed = [str(r) for r in state.get("let_through") or []]
+        gone = [e for e in listed if any(lets_through(s, [e]) for s in session_ids)]
+        if gone:
+            write_playback_state(let_through=[e for e in listed if e not in gone])
+        return gone
 
 
 def describe(view: dict) -> str:

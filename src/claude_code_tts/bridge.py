@@ -36,7 +36,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from claude_code_tts import __version__, msgqueue, reel
-from claude_code_tts.config import TTS_CONFIG_DIR, load_raw_config, session_read
+from claude_code_tts.config import TTS_CONFIG_DIR, load_raw_config, session_read, voice_lock
+from claude_code_tts.config import voice_marks as config_voice_marks
 from claude_code_tts.state import (
     click_read_through_hold,
     describe_pause_source,
@@ -493,8 +494,10 @@ class BridgeHTTPServer(ThreadingHTTPServer):
         read_output_device: Callable[[], dict | None] | None = None,
         preempt: Callable[[], None] | None = None,
         room_voice: Callable[[str, bool | None], dict | None] | None = None,
+        voice_marks: Callable[[], list] | None = None,
     ) -> None:
         super().__init__(address, BridgeHandler)
+        self.voice_marks = voice_marks or config_voice_marks
         self.token = token
         self.allowed_origins = set(allowed_origins)
         self.log_fn = log_fn
@@ -638,7 +641,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 200,
                 pause_view(
                     self.server.read_playback_state(), self.server.mic_hold_max_s(), self.server.read_output_device(),
-                    reel.read_status(),
+                    reel.read_status(), marks=self.server.voice_marks(),
                 ),
             )
         elif path == "/queue":
@@ -826,12 +829,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         before = self.server.read_playback_state()
         want = body.get("paused")
         let = body.get("let")
-        voice_on: list[str] = []
         read = click_read_through_hold(before)
         if read and let is None and (want is None or want is True):
             stop_read(read)
             self.server.log_fn("Bridge stopped the read playing through the hold; the hold stays")
-            view = pause_view(before, self.server.mic_hold_max_s())
+            view = self._view(before)
             view["changed"] = False
             view["stopped_read"] = read
             self._send_json(200, view)
@@ -857,31 +859,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if rev is not None and not isinstance(rev, str):
                 self._send_json(400, {"error": "let_rev must be the string GET /pause gave"})
                 return
-            if rev is not None and rev != let_rev(before):
-                # The list changed since the page read it (a mute, another page, the CLI):
-                # nothing is written, and the reply is the list as it is now to read again.
-                view = pause_view(before, self.server.mic_hold_max_s())
-                view["changed"] = False
-                view["error"] = "the let-through list changed since let_rev was read; read it again"
-                self.server.log_fn("Bridge refused a let list sent with a stale let_rev; nothing changed")
-                self._send_json(409, view)
+            try:
+                with voice_lock():
+                    status, view = self._pause_let(list(dict.fromkeys(let)), rev)
+            except TimeoutError as e:
+                self._send_json(503, {"error": f"the voice lock is busy, nothing written: {e}"})
                 return
-            rooms = list(dict.fromkeys(let))
-            after = self.server.set_let_through(rooms)
-            changed = (bool(before.get("paused")), list(before.get("let_through") or [])) != (
-                True,
-                list(after.get("let_through") or []),
-            )
-            if changed:
-                self.server.log_fn(f"Bridge held the queue, letting {', '.join(rooms) or 'nobody'} through")
-            # A room let through is heard: its voice switch goes on too (roomvoice.py, 9.98.0;
-            # JMO 12-02, hear's box and `claude-tts mute` are one bit). Every room named, not
-            # only the new ones, so a page resending its list over a muted room fixes it.
-            voice_on = self._voice_on(rooms)
-            if voice_on:
-                changed = True
-                self.server.log_fn(f"Bridge turned on the voice of {', '.join(voice_on)}: let through, it was muted")
-                after = self.server.read_playback_state()
+            self._send_json(status, view)
+            return
         else:
             changed = bool(before.get("paused", False)) != want
             if changed:
@@ -889,11 +874,71 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self.server.log_fn(f"Bridge {'paused' if want else 'resumed'} the queue")
             else:
                 after = before
-        view = pause_view(after, self.server.mic_hold_max_s())
+        view = self._view(after)
         view["changed"] = changed
-        if let is not None:
-            view["voice_on"] = voice_on
         self._send_json(200, view)
+
+    def _view(self, state: dict) -> dict:
+        return pause_view(state, self.server.mic_hold_max_s(), marks=self.server.voice_marks())
+
+    def _pause_let(self, rooms: list[str], rev: str | None) -> tuple[int, dict]:
+        """Write a let list, with the voice lock held: compare, write, turn voices on, one step.
+
+        Every mute takes the same lock (config.voice_lock), so none lands between the compare
+        and the write. With the let_rev the page read, a list that moved since (any mute, any
+        list write) is 409 and nothing is written; a muted room named is then turned on, since
+        the person saw it muted and chose it. With no let_rev nothing can be turned on: a muted
+        room named is left off the list, held and muted, and the reply names it in
+        `left_muted` (codex-tts, 12-05: an old list must not be a reactivation command).
+        """
+        assert self.server.set_let_through is not None
+        before = self.server.read_playback_state()
+        if rev is not None and rev != let_rev(before, self.server.voice_marks()):
+            # The list or a mute moved since the page read it (a mute, another page, the CLI):
+            # nothing is written, and the reply is the list as it is now, to read again.
+            view = self._view(before)
+            view["changed"] = False
+            view["error"] = "the let-through list or a mute changed since let_rev was read; read it again"
+            self.server.log_fn("Bridge refused a let list sent with a stale let_rev; nothing changed")
+            return 409, view
+        left_muted: list[str] = []
+        if rev is None:
+            left_muted = self._muted(rooms)
+            rooms = [r for r in rooms if r not in left_muted]
+        after = self.server.set_let_through(rooms)
+        changed = (bool(before.get("paused")), list(before.get("let_through") or [])) != (
+            True,
+            list(after.get("let_through") or []),
+        )
+        if changed:
+            self.server.log_fn(f"Bridge held the queue, letting {', '.join(rooms) or 'nobody'} through")
+        if left_muted:
+            self.server.log_fn(
+                f"Bridge left {', '.join(left_muted)} muted and off the list: a let with no let_rev turns no voice on"
+            )
+        # A room let through is heard: its voice switch goes on too (roomvoice.py, 9.98.0; JMO
+        # 12-02, hear's box and `claude-tts mute` are one bit), only under a current let_rev.
+        voice_on = self._voice_on(rooms) if rev is not None else []
+        if voice_on:
+            changed = True
+            self.server.log_fn(f"Bridge turned on the voice of {', '.join(voice_on)}: let through, it was muted")
+            after = self.server.read_playback_state()
+        view = self._view(after)
+        view["changed"] = changed
+        view["voice_on"] = voice_on
+        view["left_muted"] = left_muted
+        return 200, view
+
+    def _muted(self, rooms: list[str]) -> list[str]:
+        """The rooms named whose voice switch is off; a name with no switch is not one."""
+        if self.server.room_voice is None:
+            return []
+        out = []
+        for room in rooms:
+            view = self.server.room_voice(room, None)
+            if view is not None and not view["on"]:
+                out.append(room)
+        return out
 
     def _voice_on(self, rooms: list[str]) -> list[str]:
         """Turn on the voice of each room in a let list whose voice is off, through the room voice switch."""
@@ -909,7 +954,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 
 def pause_view(
-    state: dict, mic_hold_max_s: float = 0.0, output_device: dict | None = None, reel_status: dict | None = None
+    state: dict,
+    mic_hold_max_s: float = 0.0,
+    output_device: dict | None = None,
+    reel_status: dict | None = None,
+    *,
+    marks: list | None = None,
 ) -> dict:
     """The hold as a page sees it: the flag, who set it and since when, whether audio is out.
 
@@ -964,22 +1014,24 @@ def pause_view(
         "paused_from": (describe_pause_source(state.get("paused_from")) or None)
         if paused and state.get("paused_by") == "user"
         else None,
-        "let_rev": let_rev(state),
+        "let_rev": let_rev(state, marks or []),
     }
 
 
-def let_rev(state: dict) -> str:
-    """The revision of the let-through list a page read: the hold it belongs to and the rooms on it.
+def let_rev(state: dict, marks: list | None = None) -> str:
+    """The revision a page read: the person's hold, the rooms on its list, and every session's mute.
 
-    A POST /pause that sends `let` with the `let_rev` it read is refused (409) when the list has
-    changed since, so a page holding a stale list cannot turn on the voice of a room muted after
-    it read (codex-tts, 12-04: an old list must not be a reactivation command). Every mute takes
-    its room off the list, so a mute after the read changes the revision. Order does not count.
+    marks is config.voice_marks(): each session's mute as written and the global default. A POST
+    /pause that sends `let` with the `let_rev` it read is refused (409) when any of these moved
+    since, so a page holding a stale view cannot turn on the voice of a room muted after it read
+    (codex-tts, 12-04 and 12-05: an old list must not be a reactivation command). Order does not
+    count.
     """
     person = bool(state.get("paused")) and state.get("paused_by") == "user"
     since = state.get("paused_since") if person else None
     rooms = sorted(str(r) for r in (state.get("let_through") or [])) if person else []
-    key = json.dumps([since if isinstance(since, (int, float)) and not isinstance(since, bool) else None, rooms])
+    hold_key = since if isinstance(since, (int, float)) and not isinstance(since, bool) else None
+    key = json.dumps([hold_key, rooms, sorted(marks or [], key=lambda m: str(m[0]))])
     return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
@@ -1063,6 +1115,7 @@ class Bridge:
         read_output_device: Callable[[], dict | None] | None = None,
         preempt: Callable[[], None] | None = None,
         room_voice: Callable[[str, bool | None], dict | None] | None = None,
+        voice_marks: Callable[[], list] | None = None,
     ) -> None:
         self._log = log_fn
         self._read_state = read_playback_state
@@ -1073,6 +1126,7 @@ class Bridge:
         self._read_output_device = read_output_device
         self._preempt = preempt
         self._room_voice = room_voice
+        self._voice_marks = voice_marks
         self._server: BridgeHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -1099,6 +1153,7 @@ class Bridge:
                 read_output_device=self._read_output_device,
                 preempt=self._preempt,
                 room_voice=self._room_voice,
+                voice_marks=self._voice_marks,
             )
         except OSError as e:
             self._log(f"HTTP bridge could not listen on {bind}:{port}: {e}")
