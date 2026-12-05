@@ -279,7 +279,24 @@ ones. The reply's `voice_on` lists the rooms turned on, logged as `Bridge turned
 has no switch and is passed over. Leaving the list never mutes: a room not let through is held,
 and its replies are kept for the reel. In the other direction, every mute takes the room off the
 list. So under a person's hold a room on the list is never muted, and a page's let-through box
-and `claude-tts mute` are one bit. While a click plays through a person's hold, `{}` and
+and `claude-tts mute` are one bit.
+
+An old list must not turn a voice back on (9.98.1; codex-tts asked for it in its read of
+9.98.0). Say a page read the list, then someone ran `claude-tts mute --room jmo`, and then the
+page sent its whole list again. Without a check, the page would turn jmo's voice back on.
+
+- Every `GET /pause` and `POST /pause` reply carries `let_rev`, a 16-character revision of
+  the person's hold and the rooms on its list. Order does not count.
+- A `POST /pause` that sends `let` together with the `let_rev` it last read is refused with
+  `409` when the list has changed since then. The reply is the list as it is now, with
+  `changed: false` and an `error`, and nothing is written. Read the list again, show it, and
+  let the person choose.
+- Every mute takes its room off the list, so a mute after the read always changes `let_rev`.
+- A `let` sent with no `let_rev` is written as in 9.98.0, with no check, so a page that has
+  not changed keeps working. A page that keeps a list it read earlier should send `let_rev`.
+- `let_rev` that is not a string is `400`.
+
+While a click plays through a person's hold, `{}` and
 `{"paused": true}` stop that read instead and leave the hold: `changed` is false and
 `stopped_read` names the read's job id (9.60.0). Only the flag is written: the play loop polls it every
 50 ms and stops the player itself, rewinding a little so nothing is lost on resume, exactly as

@@ -20,6 +20,7 @@ every backend (Piper, Kokoro, sherpa) without needing phoneme timing from any.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -852,6 +853,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
             ):
                 self._send_json(400, {"error": "let must be a list of up to 32 room tags or session ids"})
                 return
+            rev = body.get("let_rev")
+            if rev is not None and not isinstance(rev, str):
+                self._send_json(400, {"error": "let_rev must be the string GET /pause gave"})
+                return
+            if rev is not None and rev != let_rev(before):
+                # The list changed since the page read it (a mute, another page, the CLI):
+                # nothing is written, and the reply is the list as it is now to read again.
+                view = pause_view(before, self.server.mic_hold_max_s())
+                view["changed"] = False
+                view["error"] = "the let-through list changed since let_rev was read; read it again"
+                self.server.log_fn("Bridge refused a let list sent with a stale let_rev; nothing changed")
+                self._send_json(409, view)
+                return
             rooms = list(dict.fromkeys(let))
             after = self.server.set_let_through(rooms)
             changed = (bool(before.get("paused")), list(before.get("let_through") or [])) != (
@@ -950,7 +964,23 @@ def pause_view(
         "paused_from": (describe_pause_source(state.get("paused_from")) or None)
         if paused and state.get("paused_by") == "user"
         else None,
+        "let_rev": let_rev(state),
     }
+
+
+def let_rev(state: dict) -> str:
+    """The revision of the let-through list a page read: the hold it belongs to and the rooms on it.
+
+    A POST /pause that sends `let` with the `let_rev` it read is refused (409) when the list has
+    changed since, so a page holding a stale list cannot turn on the voice of a room muted after
+    it read (codex-tts, 12-04: an old list must not be a reactivation command). Every mute takes
+    its room off the list, so a mute after the read changes the revision. Order does not count.
+    """
+    person = bool(state.get("paused")) and state.get("paused_by") == "user"
+    since = state.get("paused_since") if person else None
+    rooms = sorted(str(r) for r in (state.get("let_through") or [])) if person else []
+    key = json.dumps([since if isinstance(since, (int, float)) and not isinstance(since, bool) else None, rooms])
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
 def _output_device_view(device: object) -> dict | None:

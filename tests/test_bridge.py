@@ -24,6 +24,7 @@ from claude_code_tts.bridge import (
     ensure_token,
     estimated_marks,
     flush_source,
+    let_rev,
     split_sentences,
     synthesize_with_marks,
     to_playback_ms,
@@ -513,7 +514,8 @@ def test_pause_get_reports_the_hold(server: Bridge) -> None:
     assert body == {"paused": False, "paused_by": None, "held_since": None, "held_until": None,
                     "let_through": [], "mic_held": False, "speaking": False, "current": {},
                     "output_device": None, "held_for_s": None, "unheard": 0, "hold_cost": {},
-                    "reel_ready": False, "reel_last_at": None, "meeting": None, "paused_from": None}
+                    "reel_ready": False, "reel_last_at": None, "meeting": None, "paused_from": None,
+                    "let_rev": let_rev({})}
     server.fake.state.update(  # type: ignore[attr-defined]
         paused=True,
         paused_by="mic",
@@ -962,8 +964,42 @@ def held_voice_server(tts_home: Path):
     assert b.start({"bind": "127.0.0.1", "port": 0, "allowed_origins": ["https://ok.example"]})
     b.rooms = rooms  # type: ignore[attr-defined]
     b.logs = logs  # type: ignore[attr-defined]
+    b.fake = fake  # type: ignore[attr-defined]
     yield b
     b.stop()
+
+
+def test_a_stale_let_list_sent_with_its_rev_cannot_turn_a_muted_room_back_on(held_voice_server: Bridge) -> None:
+    """codex-tts, 12-04, on 9.98.0: a page's old list must not be a reactivation command."""
+    rooms, fake = held_voice_server.rooms, held_voice_server.fake  # type: ignore[attr-defined]
+    rooms["jmo"] = True
+    status, body, _ = call(held_voice_server, "POST", "/pause", {"let": ["jmo", "tts"]})
+    assert status == 200
+    page_rev = call(held_voice_server, "GET", "/pause")[1]["let_rev"]
+    assert page_rev == body["let_rev"], "the POST reply carries the revision a GET gives"
+    # `claude-tts mute --room jmo` after the page read: the room is muted and off the list.
+    rooms["jmo"] = False
+    fake.state["let_through"] = ["tts"]
+    status, body, _ = call(held_voice_server, "POST", "/pause", {"let": ["jmo", "tts"], "let_rev": page_rev})
+    assert status == 409 and body["changed"] is False and body["let_through"] == ["tts"]
+    assert body["let_rev"] != page_rev, "the refusal hands back the revision to read again"
+    assert rooms["jmo"] is False and fake.state["let_through"] == ["tts"], "nothing was written"
+    assert any("stale let_rev" in ln for ln in held_voice_server.logs)  # type: ignore[attr-defined]
+    # Read again and choose again: the person ticking jmo now is heard.
+    status, body, _ = call(held_voice_server, "POST", "/pause", {"let": ["tts", "jmo"], "let_rev": body["let_rev"]})
+    assert status == 200 and body["voice_on"] == ["jmo"] and rooms["jmo"] is True
+
+
+def test_let_rev_names_the_hold_and_its_rooms_not_their_order() -> None:
+    held = {"paused": True, "paused_by": "user", "paused_since": 100.0, "let_through": ["a", "b"]}
+    assert let_rev(held) == let_rev({**held, "let_through": ["b", "a"]})
+    assert let_rev(held) != let_rev({**held, "let_through": ["a"]})
+    assert let_rev(held) != let_rev({**held, "paused_since": 200.0}), "a new hold is a new list"
+    assert let_rev({"paused": True, "paused_by": "mic", "let_through": ["a"]}) == let_rev({})
+
+
+def test_let_rev_that_is_not_a_string_is_400(held_voice_server: Bridge) -> None:
+    assert call(held_voice_server, "POST", "/pause", {"let": ["tts"], "let_rev": 7})[0] == 400
 
 
 def test_pause_let_turns_on_the_voice_of_a_muted_room(held_voice_server: Bridge) -> None:

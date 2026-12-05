@@ -496,6 +496,10 @@ class TestLoopLetsRoomsThrough:
             time.sleep(0.1)
             # A hand hold with a's message on deck, as if paused mid-play.
             hold(["b"])
+            # The hold and the message on deck are two writes. A pass that read the state before
+            # the hold would take a's message as not held and play it (seen under the gate's
+            # load, 12-05), so the message goes on deck only once the loop has seen the hold.
+            assert _wait_for(lambda: "Paused by" in (state_dir / "daemon.log").read_text())
             st.write_playback_state(current_message={
                 "id": "aaaa0001", "session_id": "alice--claude--a", "project": "p", "text": "a was cut off",
                 "timestamp": time.time() - 5, "audio_position": 1.0,
