@@ -16,8 +16,11 @@ claude-tts render --done <id>                                         # delete i
    writes one row to the room's voice ledger
    (`event: render`) with the whole text from before the filter, and one job to
    `~/.claude-tts/render/queue/`.
-2. The daemon takes the job between messages. Nothing that holds a voice holds a render,
-   because a render makes no sound: a person's hold, a pause, a call, a recording and the
+2. The daemon makes the clip one chunk per pass of its loop. A chunk is a sentence, or 400
+   characters of a longer one, cut between words. Between two chunks the loop plays what is
+   queued, reads the hold and beats its heartbeat, so a long clip never stops the voices
+   (9.99.1). When nothing is queued the passes come back to back. Nothing that holds a voice
+   holds a render, because a render makes no sound: a person's hold, a pause, a call, a recording and the
    room's mute all let it through. It speaks the text in the room's persona (voice, tone,
    `pronounce`), with no speaker line and no sound before it.
 3. The clip is written to `~/.claude-tts/render/<room>/<id>.m4a` (AAC, mono, 64 kbit/s, from

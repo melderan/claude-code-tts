@@ -1910,49 +1910,163 @@ def claim_message(msg: dict) -> spoken.Claim | None:
     return claim
 
 
-def render_job(path: Path, raw_config: dict) -> str:
-    """Make one render job's clip (render.py) and write its outcome; the outcome word.
+RENDER_CHUNK_CHARS = 400  # one loop pass synthesizes at most this much of a render
 
-    Synthesized as the play path would speak it (prepare_message: persona, voice, tone,
-    pronounce), with no speaker line and no sound, and never played. A job older than
-    render_keep_hours is dropped: its caller gave up long ago and its clip would be pruned at
-    once. The job file goes whatever the outcome, so a job that fails is not retried forever.
+
+def render_chunks(text: str, limit: int = RENDER_CHUNK_CHARS) -> list[str]:
+    """The text in sentences, any sentence over limit cut at word boundaries; none empty."""
+    chunks: list[str] = []
+    for sentence in split_sentences(text):
+        piece = ""
+        for word in sentence.split():
+            if piece and len(piece) + 1 + len(word) > limit:
+                chunks.append(piece)
+                piece = word
+            else:
+                piece = f"{piece} {word}" if piece else word
+        if piece:
+            chunks.append(piece)
+    return chunks
+
+
+class RenderWork:
+    """One render job (render.py), made one chunk per daemon loop pass; never played.
+
+    codex-tts, 12-05, on 9.99.0: a 1 MB file synthesized in one call held the loop for minutes,
+    and nothing played or was served meanwhile. Each step() synthesizes one chunk (a sentence,
+    or RENDER_CHUNK_CHARS of one), so between two chunks the loop plays a message, reads the
+    hold, beats its heartbeat. Synthesized as the play path would speak it (prepare_message:
+    persona, voice, tone, pronounce), with no speaker line and no sound. A job older than
+    render_keep_hours is dropped: its caller gave up long ago and its clip would be pruned at once.
+    The job file goes whatever the outcome, so a job that fails is not retried forever; a daemon
+    stopped mid-render leaves the file, and the next start makes the clip from the beginning.
+    Its parts are tts_queue_* WAVs, which the startup sweep removes.
     """
-    job = render.read_job(path)
-    if job is None:
-        log(f"Render job {path.name} is unreadable; removed", "WARN")
-        path.unlink(missing_ok=True)
-        return "dropped"
-    session_id, render_id = job["session_id"], job["id"]
-    ledger_id = str(job.get("ledger_id") or "")
-    keep_hours, max_mb = render.limits(load_raw_config())
 
-    def outcome(word: str, reason: str = "", **extra: object) -> str:
-        if ledger_id and not voice_ledger.record_outcome(
-            session_id, ledger_id, word, reason, extra={"render_id": render_id, **extra}
+    def __init__(self, path: Path, raw_config: dict) -> None:
+        self.path = path
+        self.raw_config = raw_config
+        self.word = ""  # the outcome once finished
+        self.parts: list[Path] = []
+        self.index = 0
+        self.chunks: list[str] = []
+        self.p: PreparedMessage | None = None
+        self.gen: Callable[[str, Path], bool] | None = None
+        job = render.read_job(path)
+        if job is None:
+            log(f"Render job {path.name} is unreadable; removed", "WARN")
+            path.unlink(missing_ok=True)
+            self.word = "dropped"
+            return
+        self.job = job
+        self.session_id, self.render_id = job["session_id"], job["id"]
+        self.ledger_id = str(job.get("ledger_id") or "")
+        self.keep_hours, self.max_mb = render.limits(load_raw_config())
+        queued_at = job.get("timestamp")
+        if isinstance(queued_at, (int, float)) and time.time() - queued_at > self.keep_hours * 3600:
+            log(f"Render {self.render_id} for {self.session_id} queued "
+                f"{(time.time() - queued_at) / 3600:.1f} h ago; dropped")
+            self._outcome("dropped", "stale")
+            return
+        self.chunks = render_chunks(job["text"])
+        if not self.chunks:
+            self._outcome("dropped", "empty")
+            return
+        p = prepare_message({**job, "_file": path}, raw_config)
+        self.p = p
+        self.gen = sentence_generator(
+            p.persona, voice_kokoro=p.voice_kokoro, voice_kokoro_blend=p.voice_kokoro_blend, tone=p.tone,
+            voice_mlx=p.voice_mlx, speaker_mlx=p.speaker_mlx, lang_mlx=p.lang_mlx,
+        )
+        log(f"Rendering {self.render_id} for {p.project} [{p.persona}, {p.voice_label}] in "
+            f"{len(self.chunks)} chunk(s): {p.text[:50]}...")
+
+    @property
+    def done(self) -> bool:
+        return bool(self.word)
+
+    def _outcome(self, word: str, reason: str = "", **extra: object) -> str:
+        if self.ledger_id and not voice_ledger.record_outcome(
+            self.session_id, self.ledger_id, word, reason, extra={"render_id": self.render_id, **extra}
         ):
-            log(f"Voice ledger write failed for render {render_id} ({word})", "WARN")
-        path.unlink(missing_ok=True)
+            log(f"Voice ledger write failed for render {self.render_id} ({word})", "WARN")
+        self.path.unlink(missing_ok=True)
+        self.cleanup()
+        self.word = word
         return word
 
-    queued_at = job.get("timestamp")
-    if isinstance(queued_at, (int, float)) and time.time() - queued_at > keep_hours * 3600:
-        log(f"Render {render_id} for {session_id} queued {(time.time() - queued_at) / 3600:.1f} h ago; dropped")
-        return outcome("dropped", "stale")
-    if not job["text"].strip():
-        return outcome("dropped", "empty")
-    p = prepare_message({**job, "_file": path}, raw_config)
-    log(f"Rendering {render_id} for {p.project} [{p.persona}, {p.voice_label}]: {p.text[:50]}...")
-    try:
-        ok, _ = synthesize_prepared(p)
-        clip = render.convert(p.audio_file, render.room_dir(session_id) / render_id) if ok else None
+    def cleanup(self) -> None:
+        for part in self.parts:
+            part.unlink(missing_ok=True)
+        self.parts = []
+        if self.p is not None:
+            self.p.audio_file.unlink(missing_ok=True)
+
+    def fail(self, why: str) -> str:
+        log(f"Render {self.render_id} failed: {why}", "ERROR")
+        return self._outcome("failed", why)
+
+    def step(self) -> bool:
+        """Synthesize the next chunk, or finish the clip after the last; True once it is done."""
+        if self.done:
+            return True
+        assert self.p is not None and self.gen is not None
+        if not self.path.exists():
+            # Taken away under it (a person cleared the job directory): nothing to make or answer.
+            log(f"Render {self.render_id}: its job file is gone; stopped")
+            self.cleanup()
+            self.word = "dropped"
+            return True
+        if self.index < len(self.chunks):
+            part = self.p.audio_file.with_name(f"{self.p.audio_file.stem}_r{self.index}.wav")
+            self.parts.append(part)
+            if not (self.gen(self.chunks[self.index], part) and part.exists()):
+                self.fail(audio_last_error() or "synthesis failed")
+                return True
+            self.index += 1
+            return False
+        self.finish()
+        return True
+
+    def finish(self) -> str:
+        p = self.p
+        assert p is not None
+        if not concat_wavs(self.parts, p.audio_file):
+            return self.fail("the chunks did not join into one WAV")
+        clip = render.convert(p.audio_file, render.room_dir(self.session_id) / self.render_id)
         if clip is None:
-            why = (audio_last_error() or "synthesis failed") if not ok else "could not write the clip"
-            log(f"Render {render_id} failed: {why}", "ERROR")
-            return outcome("failed", why)
+            return self.fail("could not write the clip")
         duration = get_wav_duration(p.audio_file)
-    finally:
-        p.audio_file.unlink(missing_ok=True)
+        return _render_card_and_outcome(
+            p, clip, duration, self.session_id, self.render_id, self.ledger_id, self.keep_hours, self.max_mb,
+            self._outcome,
+        )
+
+
+def _render_raised(path: Path, e: Exception) -> None:
+    """A render job that raised: logged, its outcome failed, the job removed, never retried each pass."""
+    log(f"Render job {path.name} raised: {e}; removed", "ERROR")
+    raised = render.read_job(path) or {}
+    if raised.get("ledger_id"):
+        voice_ledger.record_outcome(
+            raised["session_id"], str(raised["ledger_id"]), "failed", f"raised: {e}",
+            extra={"render_id": raised["id"]},
+        )
+    path.unlink(missing_ok=True)
+
+
+def render_job(path: Path, raw_config: dict) -> str:
+    """One render job made in one go, step by step; the outcome word. The loop uses RenderWork."""
+    work = RenderWork(path, raw_config)
+    while not work.step():
+        pass
+    return work.word
+
+
+def _render_card_and_outcome(
+    p: PreparedMessage, clip: Path, duration: float, session_id: str, render_id: str, ledger_id: str,
+    keep_hours: float, max_mb: float, outcome: Callable[..., str],
+) -> str:
     playback_rate = p.effective_speed if p.effective_speed_method == "playback" else 1.0
     card = {
         "id": render_id,
@@ -1979,7 +2093,8 @@ def render_job(path: Path, raw_config: dict) -> str:
             f"Render prune: {pruned.aged} clip(s) over {keep_hours:g} h, {pruned.over_cap} over the "
             f"{max_mb:g} MB cap, {pruned.bytes_freed / 1e6:.1f} MB freed"
         )
-    log(f"Rendered {render_id}: {clip} ({card['bytes'] / 1e3:.0f} kB, {duration:.1f}s at rate 1, play at {playback_rate:g})")
+    log(f"Rendered {render_id}: {clip} ({clip.stat().st_size / 1e3:.0f} kB, {duration:.1f}s at rate 1, "
+        f"play at {playback_rate:g})")
     return outcome(render.OUTCOME_RENDERED, path=str(clip), duration_s=card["duration_s"], playback_rate=card["playback_rate"])
 
 
@@ -2281,6 +2396,14 @@ def daemon_loop(lockpick: bool = False) -> None:
     # player would otherwise leave the file to meet its own claim on the next pass and be
     # dropped as a duplicate of itself, played zero times.
     unplayed_claim: spoken.Claim | None = None
+    # A render in progress, made one chunk per pass (RenderWork); while it runs an idle pass
+    # does not sleep, so the clip is not slowed by the poll interval.
+    render_work: RenderWork | None = None
+
+    def idle(seconds: float) -> None:
+        if render_work is None:
+            time.sleep(seconds)
+
     while not _shutdown_requested:
         unplayed_claim = None
         try:
@@ -2294,23 +2417,28 @@ def daemon_loop(lockpick: bool = False) -> None:
                     log(
                         f"Unloaded {name} worker: unused for {idle_s / 60:.0f} min; it reloads on the next message"
                     )
-            jobs = render.pending_jobs()
-            if jobs:
-                # A render makes no sound, so no hold, pause, call or mute waits for it; it
-                # runs between messages, on this thread, after any prefetch (one caller per worker).
+            # A render makes no sound, so no hold, pause, call or mute waits for it. One chunk
+            # per pass, on this thread, after any prefetch (one caller per worker); the rest of
+            # the pass goes on as if there were none, so playback and the hold keep their pace.
+            if render_work is None:
+                jobs = render.pending_jobs()
+                if jobs:
+                    try:
+                        render_work = RenderWork(jobs[0], raw_config)
+                    except Exception as e:  # noqa: BLE001  one bad job is removed, never retried each pass
+                        _render_raised(jobs[0], e)
+                    if render_work is not None and render_work.done:
+                        render_work = None
+            if render_work is not None:
+                work = render_work
                 prefetch.wait()
                 try:
-                    render_job(jobs[0], raw_config)
-                except Exception as e:  # noqa: BLE001  one bad job is removed, never retried each pass
-                    log(f"Render job {jobs[0].name} raised: {e}; removed", "ERROR")
-                    raised = render.read_job(jobs[0]) or {}
-                    if raised.get("ledger_id"):
-                        voice_ledger.record_outcome(
-                            raised["session_id"], str(raised["ledger_id"]), "failed", f"raised: {e}",
-                            extra={"render_id": raised["id"]},
-                        )
-                    jobs[0].unlink(missing_ok=True)
-                continue
+                    if work.step():
+                        render_work = None
+                except Exception as e:  # noqa: BLE001
+                    work.cleanup()
+                    _render_raised(work.path, e)
+                    render_work = None
             state = read_playback_state()
             preempt_seen = _PREEMPT["asked"]
             was_paused = ledger.paused
@@ -2373,7 +2501,7 @@ def daemon_loop(lockpick: bool = False) -> None:
                 on_deck_msg = state.get("current_message")
                 on_deck_may = isinstance(on_deck_msg, dict) and _may_play(state, on_deck_msg)
                 if not allowed and not on_deck_may:
-                    time.sleep(poll_interval)
+                    idle(poll_interval)
                     continue
                 letting_through = True
                 queued = allowed
@@ -2565,7 +2693,7 @@ def daemon_loop(lockpick: bool = False) -> None:
             prefetch.discard_if_gone()
             messages = play_order(queued)  # the interrupted branch above always continues
             if not messages:
-                time.sleep(poll_interval)
+                idle(poll_interval)
                 continue
 
             msg = messages[0]

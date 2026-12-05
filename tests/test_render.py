@@ -48,9 +48,9 @@ def _job(render_id: str = "outbox-1", text: str = "Shipped the render command to
             "timestamp": time.time(), **extra}
 
 
-def _synth_ok(p: d.PreparedMessage) -> tuple[bool, None]:
-    _wav(p.audio_file)
-    return True, None
+def _synth_ok(text: str, persona: str, path: Path, *a: object, **kw: object) -> bool:
+    _wav(path)
+    return True
 
 
 # --- ids and paths -------------------------------------------------------------------------
@@ -186,7 +186,7 @@ def test_limits_take_positive_numbers_only() -> None:
 
 def _run_job(job: dict, synth: object = _synth_ok) -> tuple[str, Path]:
     path = render.write_job(job)
-    with patch.object(d, "synthesize_prepared", synth), patch.object(render.shutil, "which", return_value=None):
+    with patch.object(d, "daemon_generate_speech", synth), patch.object(render.shutil, "which", return_value=None):
         return d.render_job(path, {}), path
 
 
@@ -204,7 +204,7 @@ def test_the_daemon_makes_the_clip_writes_its_card_and_the_outcome_and_removes_t
 
 
 def test_a_failed_synthesis_is_a_failed_outcome_and_no_clip(home: Path) -> None:
-    word, path = _run_job(_job(), synth=lambda p: (False, None))
+    word, path = _run_job(_job(), synth=lambda *a, **kw: False)
     assert word == "failed" and not path.exists()
     assert not render.room_dir(ROOM).exists()
     assert [o["outcome"] for o in ledger.outcomes(ROOM)] == ["failed"]
@@ -254,7 +254,7 @@ def test_render_waits_for_the_daemon_and_prints_the_clip(home: Path, capsys: pyt
     def daemon() -> None:
         while not stop.is_set():
             for job in render.pending_jobs():
-                with patch.object(d, "synthesize_prepared", _synth_ok), patch.object(
+                with patch.object(d, "daemon_generate_speech", _synth_ok), patch.object(
                     render.shutil, "which", return_value=None
                 ):
                     d.render_job(job, {})
@@ -301,3 +301,51 @@ def test_done_deletes_the_clip_and_its_card_and_says_1_when_nothing_is_there(hom
     assert _cli(_args(done="c1")) == 0
     assert not clip.exists() and not clip.with_suffix(".json").exists()
     assert _cli(_args(done="c1")) == 1
+
+
+# --- one chunk per pass --------------------------------------------------------------------
+
+
+def test_render_chunks_are_sentences_and_a_long_one_is_cut_at_words() -> None:
+    assert d.render_chunks("One. Two!  Three?") == ["One.", "Two!", "Three?"]
+    long = " ".join(["word"] * 200)  # 999 characters, no full stop
+    chunks = d.render_chunks(long, limit=100)
+    assert all(len(c) <= 100 for c in chunks) and " ".join(chunks) == long
+    assert d.render_chunks("   ") == []
+
+
+def test_a_long_render_does_not_hold_the_loop(home: Path) -> None:
+    """codex-tts, 12-05, on 9.99.0: while a long clip is made, queued speech still plays and the loop beats."""
+    import importlib.util
+
+    from tests import loop_passes
+
+    spec = importlib.util.spec_from_file_location("test_pause_ledger", Path(__file__).parent / "test_pause_ledger.py")
+    assert spec is not None and spec.loader is not None
+    harness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(harness)
+
+    _state_dir, queue_dir, spoken, patches = harness.loop_harness(home, {})
+    n = 40
+    words = "A reply that must not wait for the clip."
+    render.write_job(_job("long", text=" ".join(f"Render chunk {i}." for i in range(n))))
+    (queue_dir / f"{time.time():.6f}_reply0001.json").write_text(json.dumps(
+        {"id": "reply0001", "session_id": "alice--claude--a", "project": "p", "text": words, "timestamp": time.time()}))
+    for p in patches:
+        p.start()
+    runner = None
+    try:
+        with patch.object(render.shutil, "which", return_value=None):
+            runner = harness.start_loop()
+            assert loop_passes.wait_for(lambda: words in spoken, timeout=10)
+            at = spoken.index(words)
+            assert at < n // 2, f"the reply played after {at} of {n} chunks: the render held the loop"
+            assert loop_passes.wait_for(lambda: (render.room_dir(ROOM) / "long.wav").exists(), timeout=10)
+    finally:
+        if runner is not None:
+            harness.stop_loop(runner)
+        for p in reversed(patches):
+            p.stop()
+    assert sum(1 for s in spoken if s.startswith("Render chunk")) == n, "every chunk made once"
+    (hit,) = [o for o in ledger.outcomes(ROOM) if o.get("id") == "led1"]
+    assert hit["outcome"] == "rendered"
