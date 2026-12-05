@@ -253,6 +253,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--words", type=Path, default=None)
     parser.add_argument("--allow", type=Path, default=None, help=f"approved lapses (default {ALLOW_FILE})")
     args = parser.parse_args(argv)
+    # Into a pipe stdout is block-buffered and stderr is not, so a hit printed to stderr landed
+    # ahead of the approved lines printed before it (2026-12-05). Each line goes out when written.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(line_buffering=True)
     home = lists_home(args.repo)
     if home != args.repo and not args.words:
         print(f"private-check: a linked worktree; {WORDS_FILE} and {ALLOW_FILE} from the main checkout {home}")

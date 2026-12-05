@@ -260,3 +260,29 @@ class TestApprovedLapses:
         allow.write_text("kit.sh\tsecret-host\tJMO: the pattern text sits in this file\n")
         git(path, "add", "-f", ".private-allow")
         assert pc.main(["--repo", str(path), "--words", str(words), "--allow", str(allow)]) == 0
+
+
+def test_one_pipe_keeps_the_lines_in_the_order_they_were_written(repo):
+    """stdout and stderr into one pipe: an approved line is never glued to the hit after it.
+
+    2026-12-05: the one hit printed to stderr landed inside a block-buffered stdout's approved
+    lines, so a reader of the gate's log missed it. stdout is flushed line by line.
+    """
+    path, words = repo
+    (path / "kit.sh").write_text("docker run secret-host\n")
+    (path / "README.md").write_text("see acme-internal\n")
+    git(path, "add", "kit.sh", "README.md")
+    git(path, "commit", "-q", "-m", "chore: kit")
+    allow = path / "allow.tsv"
+    allow.write_text("kit.sh\tsecret-host\tJMO: the kit names it\n")
+    run = subprocess.run(
+        ["python3", str(SCRIPT), "--repo", str(path), "--words", str(words), "--allow", str(allow)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert run.returncode == 1
+    lines = run.stdout.splitlines()
+    approved = next(i for i, ln in enumerate(lines) if ln.startswith("private-check: approved kit.sh:1"))
+    hit = next(i for i, ln in enumerate(lines) if ln.startswith("private-check: README.md:1: matches"))
+    assert approved < hit, run.stdout
