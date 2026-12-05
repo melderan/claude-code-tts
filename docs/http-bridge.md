@@ -287,9 +287,10 @@ reads of 9.98.0 and 9.98.1). Say a page read the list, then someone ran
 page would turn jmo's voice back on.
 
 - Every `GET /pause` and `POST /pause` reply carries `let_rev`, a 16-character revision. It
-  covers the person's hold, the rooms on its list and every session's mute (each session file's
-  `muted`, config.json's global `muted`, which is the mute of every session with no flag of its
-  own, and `default_muted`). Order does not count, and any mute of any room moves it.
+  covers the person's hold, the rooms on its list and every session's mute (each session's own
+  flag, the global `muted`, which is the mute of every session with no flag of its own, and
+  `default_muted`, all read from `~/.claude-tts/mutes.d/` since 9.100.0). Order does not count,
+  and any mute of any room moves it.
 - Only a `let` sent with the current `let_rev` can turn a voice on. When anything that
   `let_rev` covers has moved since the page read it, the `POST` is refused with `409`. The
   reply is the state as it is now, with `changed: false` and an `error`, and nothing is
@@ -298,17 +299,33 @@ page would turn jmo's voice back on.
   (held and muted), and the reply lists it in `left_muted`. The daemon logs `Bridge left
   <rooms> muted and off the list`. The rest of the list is written, so a page that has not
   changed can still hold and let unmuted rooms through.
-- The compare and the write are one step. Every writer of a mute or of the list
-  (`claude-tts mute`, `mute --room`, `mute --all`, `unmute --all`, `voice`, `/voice`, this
-  route, the installer menu's mute toggle and its one-time 9.23.0 migration) takes the flock on
-  `~/.claude-tts/voice.lock` first. On the daemon's machine no mute can land between the check
-  and the write. A writer that holds the lock past 5 s gives `503`, and nothing is written.
-- That guarantee stops at the daemon's machine. A mute sent from inside a sandbox reaches the
-  lock file over the sandbox's mount, and flock does not cross that mount: on 2026-12-05 a
-  sandbox took, at once, the flock the Mac daemon was holding on `daemon.lock`. So a sandbox's
-  mute that lands in the moment between this route's compare and its write (one file read and
-  one rename) can still be undone by a stale list. Closing that needs one lock authority: a
-  mute sent from a sandbox applied by the daemon itself. Not built yet.
+- The compare and the write are one step. Every mute, and every let-through move that goes
+  with one, is an operation of one authority (mutes.py, 9.100.0): `claude-tts mute`, `mute
+  --room`, `mute --all`, `unmute`, `unmute --all`, `voice`, `hold --let|--me`, `/voice`, this
+  route's `let`, the installer menu's mute toggle and a hook's one-time inherit. On the
+  daemon's machine an operation runs in the caller's process under the flock on
+  `~/.claude-tts/voice.lock`, the lock this route holds from its compare to its write. A writer
+  that holds the lock past 5 s gives `503`, and nothing is written.
+- A sandbox's mute is applied by the daemon. flock does not cross a sandbox's mount (on
+  2026-12-05 a sandbox took, at once, the flock the Mac daemon was holding on `daemon.lock`), so
+  a caller whose host id (hostname and boot) is not the one the daemon wrote at its start
+  queues the operation in `~/.claude-tts/voice-ops/`. The daemon applies it under the same lock
+  before it reads the speech queue, on every loop pass and at its start before anything plays,
+  and the caller waits for the outcome. So no mute, from anywhere, lands between this route's
+  compare and its write.
+- A mute lives in `~/.claude-tts/mutes.d/`, which no other writer touches: before 9.100.0 a
+  `claude-tts speed` or `pronounce` that read its file before a mute could write the unmuted copy
+  back. The daemon also reads the mute when a reply is about to play, so a stale write to
+  `playback.json` that puts a muted room back on the list does not make it speak.
+- An unmute follows the mute as it is now, never a list: a room comes back on only through an
+  unmute, `voice on`, `/voice`, or a `let` with the current `let_rev`. A list a page or a
+  sandbox wrote earlier turns nothing on.
+- Not covered: the other fields of `playback.json` (pause, kraken, a hold with no list) are
+  still written from a sandbox with no exclusion, so a stale write there can move a hold or put
+  a room back on the list. It cannot unmute anything.
+- An older claude-tts (a sandbox's pinned wheel) writes only the old keys (`muted` in
+  sessions.d and config.json). Its mute counts for a session with no entry in mutes.d yet;
+  where an entry exists, `claude-tts status` prints a `Skew:` line naming the disagreement.
 - `let_rev` that is not a string is `400`.
 
 While a click plays through a person's hold, `{}` and

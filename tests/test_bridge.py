@@ -1094,6 +1094,46 @@ def test_the_installers_global_mute_moves_the_rev_so_a_stale_let_turns_no_voice_
         b.stop()
 
 
+def test_a_stale_let_after_a_sandboxs_mute_is_409_and_the_room_stays_muted(
+    tts_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """codex-tts, 12-05 (79dc): a sandbox's mute reaches the daemon as a queued op, then the page's old POST comes.
+
+    The mute is applied by the daemon's authority (mutes.py), so it moves the revision as any
+    mute on the Mac does, and the stale list neither lets the room through nor turns it on.
+    """
+    from claude_code_tts import mutes, roomvoice
+
+    (tts_home / "sessions.d").mkdir()
+    config_mod.session_file("jmo").write_text(json.dumps({"persona": "claude-connery"}))
+    real_host = mutes.HOST_FILE.read_text()
+
+    def room_voice(room: str, on: bool | None) -> dict | None:
+        if room != "jmo":
+            return None
+        voice = not roomvoice._muted("jmo", config_mod.load_raw_config())
+        return {"room": room, "on": voice, "audible": voice, "reasons": [], "sessions": ["jmo"]}
+
+    fake = FakeHoldState()
+    b = Bridge(log_fn=lambda _: None, read_playback_state=fake.read, clear_current_message=fake.clear,
+               set_paused=fake.set_paused, set_let_through=fake.set_let_through, room_voice=room_voice)
+    assert b.start({"bind": "127.0.0.1", "port": 0, "allowed_origins": ["https://ok.example"]})
+    try:
+        call(b, "POST", "/pause", {"let": ["jmo"]})
+        page_rev = _rev(b)
+        host, _, _ = mutes.host_id().partition("|")
+        mutes.HOST_FILE.write_text(json.dumps({"host_id": f"{host}|a-sandbox-boot"}))  # the sandbox's view
+        queued = mutes.run({"op": "session", "sessions": ["jmo"], "muted": True}, wait_s=0)
+        assert queued["queued"] and roomvoice._muted("jmo", {}) is False
+        mutes.HOST_FILE.write_text(real_host)
+        assert mutes.apply_queued()[0]["ok"]  # the daemon's next pass
+        status, body, _ = call(b, "POST", "/pause", {"let": ["jmo"], "let_rev": page_rev})
+        assert status == 409 and body["let_rev"] != page_rev
+        assert roomvoice._muted("jmo", {}) is True
+    finally:
+        b.stop()
+
+
 def test_let_rev_names_the_hold_its_rooms_and_the_mutes_not_their_order() -> None:
     held = {"paused": True, "paused_by": "user", "paused_since": 100.0, "let_through": ["a", "b"]}
     assert let_rev(held) == let_rev({**held, "let_through": ["b", "a"]})

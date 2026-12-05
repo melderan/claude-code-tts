@@ -1482,7 +1482,8 @@ def _migrate_speak_by_default() -> None:
     config files, so every room JMO rebuilt after upgrading started silent (2026-09-30). Gated by
     the config ``version`` key, 1 -> 2, so it runs once; a later ``claude-tts mute --all`` is kept
     because it writes a file that is already at version 2. Session files are not touched: a session
-    muted by hand stays muted.
+    muted by hand stays muted. It writes the old keys only: a config still at version 1 is from
+    before mutes.d (9.100.0), and mutes.d's one-time migration reads these keys after it.
     """
     if not TTS_CONFIG_FILE.exists():
         return
@@ -1628,14 +1629,15 @@ def toggle_global_mute() -> bool:
     The global mute is the mute of every session with no flag of its own, so it is part of the
     bridge's let_rev (config.voice_marks) and its writer takes config.voice_lock, as every other
     mute does (codex-tts, 12-05: a page's stale let list passed the compare after this toggle).
+    9.100.0: the global mute lives in mutes.d, flipped by the mute authority (mutes.py);
+    RuntimeError when it was not applied.
     """
-    from claude_code_tts.config import voice_lock
+    from claude_code_tts import mutes
 
-    with voice_lock():
-        config = load_config()
-        config["muted"] = not config.get("muted", False)
-        save_config(config)
-    return bool(config["muted"])
+    out = mutes.run({"op": "toggle_all"})
+    if not out.get("ok"):
+        raise RuntimeError(f"global mute not changed: {out.get('reason')}")
+    return bool(out["result"]["muted"])
 
 
 def get_installed_version() -> str | None:

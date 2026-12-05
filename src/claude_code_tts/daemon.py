@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from claude_code_tts import ledger as voice_ledger
-from claude_code_tts import msgqueue, render, spoken, summonsound, volume
+from claude_code_tts import msgqueue, mutes, render, spoken, summonsound, volume
 from claude_code_tts import state as daemon_state
 from claude_code_tts.audio import _set_last_error as audio_set_last_error
 from claude_code_tts.audio import (
@@ -228,6 +228,36 @@ def _speaking(msg: dict) -> None:
     _SPEAKING["lane"] = str(msg.get("lane") or "")
     _SPEAKING["queued_at"] = msg.get("timestamp")
     _SPEAKING["summon"] = bool(msg.get("summon"))
+
+
+def apply_voice_ops() -> None:
+    """Apply the mutes other machines queued (mutes.py); a failure is logged, never stops the loop."""
+    try:
+        mutes.apply_queued(log=log)
+    except Exception as e:  # noqa: BLE001  a bad op file must not stop the voices
+        log(f"Voice ops not applied this pass: {e}", "WARN")
+
+
+def muted_at_play(msg: dict) -> bool:
+    """Whether a reply's session is muted now, read from mutes.d at the moment it would play.
+
+    The hook does not queue a muted session's reply, but a reply queued before a mute, or kept
+    through a hold whose let-through list a stale write changed, reaches the player; the mute
+    decides there too (codex-tts, 12-05). A person's click (the now lane) and anything with a
+    source of its own (a summon, a bridge page) are the person's choice and are not a room's reply.
+    The session's own flag, else the global mute; default_muted is how a new session starts, which
+    the hook decided when it queued the reply.
+    """
+    if msg.get("type") == "control" or msg.get("source") or str(msg.get("lane") or "") == NOW_LANE:
+        return False
+    session = str(msg.get("session_id") or "")
+    if not mutes.valid_session(session):
+        return False
+    try:
+        return mutes.resolve(session, load_raw_config(), has_file=True)
+    except Exception as e:  # noqa: BLE001  an unreadable store must not silence everyone
+        log(f"Mute of {session} unread at play: {e}", "WARN")
+        return False
 
 
 def _may_play(state: dict, msg: dict) -> bool:
@@ -1372,7 +1402,7 @@ def speak_announcement(text: str, persona: str = "claude-prime") -> None:
     if held(read_playback_state()):
         log(f"Held, so not spoken: {text}")
         return
-    if load_raw_config().get("muted") is True:
+    if mutes.all_state(load_raw_config())["muted"]:
         log(f"Muted (claude-tts mute --all), so not spoken: {text}")
         return
     audio_file = AUDIO_TMP_DIR / "tts_daemon_announce.wav"
@@ -2149,6 +2179,13 @@ def daemon_loop(lockpick: bool = False) -> None:
     log("Daemon starting...")
     write_pid()
     msgqueue.ensure_dir()
+    # This machine is where mutes run in-process; mutes queued while no daemon ran (a sandbox's)
+    # are applied now, before the bridge, the announcement or any reply can play (mutes.py).
+    try:
+        mutes.write_host_file()
+    except OSError as e:
+        log(f"Could not write {mutes.HOST_FILE}: {e}; every mute is queued for this daemon", "WARN")
+    apply_voice_ops()
 
     config = get_queue_config()
     poll_interval = config["idle_poll_ms"] / 1000.0
@@ -2421,6 +2458,7 @@ def daemon_loop(lockpick: bool = False) -> None:
         try:
             if write_heartbeat() and ensure_pid_file():
                 log("daemon.pid was missing (a status check elsewhere removed it); written again", "WARN")
+            apply_voice_ops()  # before this pass reads the queue, so no reply plays past a mute
             if time.monotonic() - last_reap >= WORKER_REAP_EVERY_S:
                 last_reap = time.monotonic()
                 msgqueue.sweep_orphan_temps(log)
@@ -2559,6 +2597,11 @@ def daemon_loop(lockpick: bool = False) -> None:
                 # room let through can speak now; it replays from its start on release.
                 if queued:
                     requeue_interrupted(interrupted)
+                interrupted = None
+            if interrupted and muted_at_play(interrupted):
+                # Muted since it was cut off: the rest of it is not spoken either (mutes.py).
+                log(f"Muted, so not resumed: {interrupted.get('session_id')} ({interrupted.get('id')})")
+                _outcome(interrupted, "dropped", "muted")
                 interrupted = None
             if interrupted:
                 prefetch.wait()  # never synthesize on this thread while a prefetch runs
@@ -2717,6 +2760,12 @@ def daemon_loop(lockpick: bool = False) -> None:
             # Control messages
             if msg.get("type") == "control":
                 handle_control_message(msg)
+                msg_file.unlink(missing_ok=True)
+                continue
+
+            if muted_at_play(msg):
+                log(f"Muted, so not spoken: {msg.get('session_id')} ({msg.get('id')})")
+                _outcome(msg, "dropped", "muted")
                 msg_file.unlink(missing_ok=True)
                 continue
 

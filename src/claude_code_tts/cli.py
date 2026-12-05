@@ -29,7 +29,6 @@ from claude_code_tts.config import (
     TTS_SESSIONS_DIR,
     VOICES_DIR,
     TTSConfig,
-    apply_mute,
     atomic_write_json,
     debug,
     load_config,
@@ -55,9 +54,10 @@ def cmd_status(args: argparse.Namespace) -> None:
     sid = get_session_id()
     cfg = load_config(sid)
 
-    # Determine mute source
-    session_data = cfg.raw_session
-    if "muted" in session_data:
+    # Determine mute source: the session's own flag in mutes.d (9.100.0), else the old key
+    from claude_code_tts import mutes
+
+    if mutes.session_flag(sid) is not None:
         mute_source = "session"
     elif cfg.global_muted:
         mute_source = "global"
@@ -90,6 +90,8 @@ def cmd_status(args: argparse.Namespace) -> None:
 
     print(f"Session:  {sid}")
     print(f"Muted:    {str(cfg.muted).lower()} ({mute_source})")
+    if skewed := mutes.skew(sid):
+        print(f"Skew:     {skewed}")
     from claude_code_tts.roomvoice import describe as describe_voice
     from claude_code_tts.roomvoice import room_of, room_voice
 
@@ -249,15 +251,34 @@ def _no_such_room(room: str) -> None:
     sys.exit(1)
 
 
+def _voice_not_applied(outcome: dict) -> None:
+    """A mute the authority did not apply (mutes.py): say why on stderr and exit 1.
+
+    Away from the daemon's machine a mute is queued for the daemon; one it has not applied by
+    the wait's end stays queued and is applied before anything plays when the daemon next runs.
+    """
+    reason = outcome.get("reason") or "not applied"
+    print(f"Not applied: {reason}", file=sys.stderr)
+    if outcome.get("queued"):
+        print(f"Queued as voice op {outcome.get('id')}; the daemon applies it before anything plays.", file=sys.stderr)
+    sys.exit(1)
+
+
 def _set_room_muted(room: str, muted: bool) -> None:
     """Mute or unmute one room: the room's one switch (roomvoice.py), as `claude-tts voice off|on`.
 
     Prints each session, then whether the room is heard; exit 1 when no session is the room's.
     """
-    from claude_code_tts.roomvoice import describe, set_room_voice
+    from claude_code_tts.roomvoice import NotApplied, describe, set_room_voice
     from claude_code_tts.state import pause_source
 
-    view = set_room_voice(room, not muted, source=pause_source(f"claude-tts {'mute' if muted else 'unmute'} --room {room}"))
+    try:
+        view = set_room_voice(
+            room, not muted, source=pause_source(f"claude-tts {'mute' if muted else 'unmute'} --room {room}")
+        )
+    except NotApplied as e:
+        _voice_not_applied(e.outcome)
+        return
     if view is None:
         _no_such_room(room)
         return
@@ -272,14 +293,18 @@ def cmd_voice(args: argparse.Namespace) -> None:
 
     Exit 0 when shown or set, 1 when no session is the room's. With no --room, this session's room.
     """
-    from claude_code_tts.roomvoice import describe, room_of, room_voice, set_room_voice
+    from claude_code_tts.roomvoice import NotApplied, describe, room_of, room_voice, set_room_voice
     from claude_code_tts.state import pause_source
 
     room = args.room or room_of(get_session_id())
     if args.action == "show":
         view = room_voice(room)
     else:
-        view = set_room_voice(room, args.action == "on", source=pause_source(f"claude-tts voice {args.action}"))
+        try:
+            view = set_room_voice(room, args.action == "on", source=pause_source(f"claude-tts voice {args.action}"))
+        except NotApplied as e:
+            _voice_not_applied(e.outcome)
+            return
     if view is None:
         _no_such_room(room)
         return
@@ -309,31 +334,18 @@ def cmd_mute(args: argparse.Namespace) -> None:
         return
 
     if getattr(args, "all", False):
-        from claude_code_tts.config import voice_lock
-        from claude_code_tts.state import pause_source, read_playback_state, write_playback_state
+        from claude_code_tts import mutes
+        from claude_code_tts.state import pause_source
 
-        source = pause_source("claude-tts mute --all")
-        count = 0
-        with voice_lock():  # the mutes and the list move together (bridge let_rev, 9.98.1)
-            config["default_muted"] = True
-            config["muted"] = True
-            save_raw_config(config)
-            if TTS_SESSIONS_DIR.is_dir():
-                for sf in TTS_SESSIONS_DIR.glob("*.json"):
-                    try:
-                        data = json.loads(sf.read_text())
-                        atomic_write_json(sf, apply_mute(data, True, source))
-                        count += 1
-                    except (json.JSONDecodeError, OSError):
-                        pass
-
-            # Every room is muted, so a person's hold lets nobody through (roomvoice.py, 9.98.0).
-            held = read_playback_state()
-            by_person = held.get("paused") and held.get("paused_by") == "user"
-            listed = list(held.get("let_through") or []) if by_person else []
-            if listed:
-                write_playback_state(let_through=[])
-        print(f"All sessions muted ({count} session files + global default).")
+        # Every session, the global mute and the default, and an empty let-through list under a
+        # person's hold, in one operation of the mute authority (mutes.py, 9.100.0).
+        out = mutes.run({"op": "all", "muted": True, "source": pause_source("claude-tts mute --all")})
+        if not out.get("ok"):
+            _voice_not_applied(out)
+            return
+        count = out["result"]["sessions"]
+        listed = out["result"]["off_list"]
+        print(f"All sessions muted ({count} sessions + global default).")
         if listed:
             print(f"Taken off the hold's let-through list: {', '.join(str(r) for r in listed)}")
         print("")
@@ -342,14 +354,16 @@ def cmd_mute(args: argparse.Namespace) -> None:
         print("Use /tts-unmute to restore voice for a specific session.")
         return
 
-    from claude_code_tts.config import voice_lock
-    from claude_code_tts.roomvoice import take_off_the_list
     from claude_code_tts.state import pause_source
 
     sid = get_session_id(for_write=True)
-    with voice_lock():  # the mute and the list move together (bridge let_rev, 9.98.1)
-        set_session_muted(sid, True, pause_source("claude-tts mute"))
-        gone = take_off_the_list([sid])  # a muted room is never on the let-through list (9.98.0)
+    # The mute and its let-through list move are one operation (a muted room is never on the
+    # list, 9.98.0), applied by the mute authority (mutes.py, 9.100.0).
+    out = set_session_muted(sid, True, pause_source("claude-tts mute"))
+    if not out.get("ok"):
+        _voice_not_applied(out)
+        return
+    gone = out["result"]["off_list"]
     print(f"Session muted: {sid}")
     if gone:
         print(f"Taken off the hold's let-through list: {', '.join(gone)}")
@@ -377,25 +391,13 @@ def cmd_unmute(args: argparse.Namespace) -> None:
         return
 
     if getattr(args, "all", False):
-        from claude_code_tts.config import voice_lock
+        from claude_code_tts import mutes
 
-        count = 0
-        with voice_lock():
-            config = load_raw_config()
-            config["default_muted"] = False
-            config["muted"] = False
-            save_raw_config(config)
-            if TTS_SESSIONS_DIR.is_dir():
-                for sf in TTS_SESSIONS_DIR.glob("*.json"):
-                    try:
-                        data = json.loads(sf.read_text())
-                        if "muted" in data:
-                            del data["muted"]
-                            data.pop("muted_from", None)
-                            atomic_write_json(sf, data)
-                            count += 1
-                    except (json.JSONDecodeError, OSError):
-                        pass
+        out = mutes.run({"op": "all", "muted": False})
+        if not out.get("ok"):
+            _voice_not_applied(out)
+            return
+        count = out["result"]["sessions"]
         print(f"All sessions unmuted ({count} session flags cleared + global default).")
         print("")
         print("Every Claude session speaks, and new ones start speaking.")
@@ -403,7 +405,10 @@ def cmd_unmute(args: argparse.Namespace) -> None:
         return
 
     sid = get_session_id(for_write=True)
-    set_session_muted(sid, False)
+    out = set_session_muted(sid, False)
+    if not out.get("ok"):
+        _voice_not_applied(out)
+        return
     print(f"Session unmuted: {sid}")
     print("")
     print("This session will now speak.")
@@ -2104,9 +2109,13 @@ def cmd_hold(args: argparse.Namespace) -> None:
         print(f"No longer let through: {', '.join(dropped)}")
     if rooms:
         # A room let through is heard: its voice switch goes on too (roomvoice.py, 9.98.0).
-        from claude_code_tts.roomvoice import voice_on_for
+        from claude_code_tts.roomvoice import NotApplied, voice_on_for
 
-        turned = voice_on_for(rooms)
+        try:
+            turned = voice_on_for(rooms)
+        except NotApplied as e:
+            _voice_not_applied(e.outcome)
+            return
         if turned:
             print(f"Voice turned on (let through, it was muted): {', '.join(turned)}")
     if state.get("mic_held"):
@@ -2892,10 +2901,25 @@ def _inherit_session_settings(session_id: str, transcript_path: str) -> bool:
         pin = load_raw_config().get("project_personas", {}).get(project_id)
         if pin:
             inherited["persona"] = pin
-    if not inherited:
+    from claude_code_tts import mutes
+
+    has_mute = mutes.entry(project_id) is not None
+    if not inherited and not has_mute:
         return False
-    atomic_write_json(session_file(session_id), inherited)
-    debug(f"session {session_id}: inherited {', '.join(sorted(inherited))} from {project_id}")
+    if inherited:
+        atomic_write_json(session_file(session_id), inherited)
+    if has_mute:
+        # The mute lives in mutes.d (9.100.0): copied by the authority, never waited for here, so
+        # a hook does not stall; away from the daemon it is applied before the daemon's next play.
+        op = {"op": "inherit", "session": session_id, "from": project_id}
+        try:
+            if mutes.on_daemon_host():
+                mutes.apply(op)
+            else:
+                mutes.queue(op)
+        except (OSError, ValueError) as e:
+            debug(f"session {session_id}: mute not inherited from {project_id}: {e}")
+    debug(f"session {session_id}: inherited {', '.join(sorted(inherited)) or 'its mute'} from {project_id}")
     return True
 
 

@@ -62,6 +62,27 @@ def _own_audio_dir(monkeypatch, tmp_path_factory):
     monkeypatch.setattr("claude_code_tts.daemon.AUDIO_TMP_DIR", tmp_path_factory.mktemp("audio"))
 
 
+@pytest.fixture(autouse=True)
+def _own_mute_store(monkeypatch, tmp_path_factory):
+    """Every test gets its own mutes.d, voice-ops queue and daemon host file (mutes.py, 9.100.0).
+
+    The host file names this machine, so a mute in a test runs in-process as on the daemon's
+    Mac; a test of the queued path removes it or writes another host id. Siblings of tmp_path,
+    not inside it: tests assert on what tmp_path contains. config.json too: a mute copies its
+    value into config.json's old keys, and one test's mute in the shared HOME's file muted every
+    daemon test after it (2026-12-05).
+    """
+    from claude_code_tts import config as config_mod
+    from claude_code_tts import mutes
+
+    store = tmp_path_factory.mktemp("mute-store")
+    monkeypatch.setattr(config_mod, "TTS_CONFIG_FILE", store / "config.json")
+    monkeypatch.setattr(mutes, "MUTES_DIR", store / "mutes.d")
+    monkeypatch.setattr(mutes, "OPS_DIR", store / "voice-ops")
+    monkeypatch.setattr(mutes, "HOST_FILE", store / "daemon-host.json")
+    mutes.write_host_file()
+
+
 @pytest.fixture
 def fake_state_dir(tmp_path, monkeypatch):
     """Redirect the hook's /tmp watermark, record and quiet-mark files into tmp_path so tests don't collide.

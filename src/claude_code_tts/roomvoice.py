@@ -17,6 +17,7 @@ copy. room_voice names every other reason an "on" room is not heard right now.
 from __future__ import annotations
 
 from claude_code_tts import config as config_mod
+from claude_code_tts import mutes
 from claude_code_tts.state import (
     describe_mute_source,
     heartbeat_fresh,
@@ -57,9 +58,24 @@ def _muted(session_id: str, raw: dict) -> bool:
     """A listed session's mute as load_config resolves it: its own flag, else the global mute.
 
     default_muted applies only to a session with no file, and every listed session has one.
+    The flag is read from mutes.d (mutes.py, 9.100.0), where no other writer reaches it.
     """
-    flag = config_mod.session_read(session_id).get("muted")
-    return bool(flag) if flag is not None else bool(raw.get("muted", False))
+    return mutes.resolve(session_id, raw, has_file=True)
+
+
+class NotApplied(RuntimeError):
+    """A voice switch the authority did not apply (mutes.run's outcome says why)."""
+
+    def __init__(self, outcome: dict):
+        super().__init__(str(outcome.get("reason") or "not applied"))
+        self.outcome = outcome
+
+
+def _run(op: dict) -> dict:
+    out = mutes.run(op)
+    if not out.get("ok"):
+        raise NotApplied(out)
+    return out.get("result") or {}
 
 
 def room_voice(room: str, *, daemon_up: bool | None = None) -> dict | None:
@@ -77,7 +93,7 @@ def room_voice(room: str, *, daemon_up: bool | None = None) -> dict | None:
     raw = config_mod.load_raw_config()
     muted = [s for s in sessions if _muted(s, raw)]
     # Who muted each session and when (9.97.0), so a forgotten mute is found by its writer.
-    origin = {s: config_mod.session_read(s).get("muted_from") for s in muted}
+    origin = {s: mutes.session_origin(s) for s in muted}
     by = {s: describe_mute_source(origin[s]) for s in muted}
     state = read_playback_state()
     reasons: list[dict] = []
@@ -123,22 +139,31 @@ def set_room_voice(
     On: every session of the room unmuted, and under a person's hold the room let through.
     Off: every session muted, and every entry of the hold's list that lets the room through
     removed. A hold is never started or ended here. source (state.pause_source()) is who turned
-    the room off, kept with each session's mute as muted_from.
+    the room off, kept with each session's mute as muted_from. Applied by the mute authority
+    (mutes.run); NotApplied when it was not.
     """
+    if not room_sessions(room):
+        return None
+    _run({"op": "room", "room": room, "on": on, "source": source})
+    return room_voice(room, daemon_up=daemon_up)
+
+
+def set_room_voice_here(room: str, on: bool, source: dict | None = None) -> bool:
+    """set_room_voice's writes, for the authority under the voice lock; False when no session is the room's."""
     sessions = room_sessions(room)
     if not sessions:
-        return None
+        return False
     with config_mod.voice_lock():  # the mutes and the list move together (bridge let_rev, 9.98.1)
         for sid in sessions:
-            config_mod.set_session_muted(sid, not on, source)
+            mutes.write_session(sid, not on, source)
         state = read_playback_state()
         if state.get("paused") and state.get("paused_by") == "user":
             listed = [str(r) for r in state.get("let_through") or []]
             if on and not any(lets_through(s, listed) for s in sessions):
                 write_playback_state(let_through=listed + [room])
             elif not on:
-                take_off_the_list(sessions)
-    return room_voice(room, daemon_up=daemon_up)
+                take_off_the_list_here(sessions)
+    return True
 
 
 # One bit (JMO, 2026-12-02: "I was hoping that the toggle box in HEAR is just a graphical toggle
@@ -155,13 +180,20 @@ def voice_on_for(rooms: list[str], *, daemon_up: bool | None = None) -> list[str
 
     For the writers of the let-through list (the bridge's POST /pause let, `claude-tts hold
     --let|--me`), so a room let through is heard. A name with no session here (the reel's
-    `tldl` before it first speaks, a browser label) has no switch and is passed over.
+    `tldl` before it first speaks, a browser label) has no switch and is passed over. Applied
+    by the mute authority; NotApplied when it was not.
     """
+    return list(_run({"op": "let", "rooms": list(rooms)}).get("turned_on") or [])
+
+
+def voice_on_for_here(rooms: list[str]) -> list[str]:
+    """voice_on_for's writes, for the authority under the voice lock."""
     turned = []
     for room in dict.fromkeys(rooms):
-        view = room_voice(room, daemon_up=daemon_up)
-        if view is not None and not view["on"]:
-            set_room_voice(room, True, daemon_up=daemon_up)
+        sessions = room_sessions(room)
+        raw = config_mod.load_raw_config()
+        if sessions and any(_muted(s, raw) for s in sessions):
+            set_room_voice_here(room, True)
             turned.append(room)
     return turned
 
@@ -171,7 +203,13 @@ def take_off_the_list(session_ids: list[str]) -> list[str]:
 
     For every mute: a muted room on the list is the 12-02 case, a box that says heard over a
     silent room. Returns the entries removed; no hold, or nothing on the list for them, is [].
+    Applied by the mute authority; NotApplied when it was not.
     """
+    return list(_run({"op": "off_list", "sessions": list(session_ids)}).get("off_list") or [])
+
+
+def take_off_the_list_here(session_ids: list[str]) -> list[str]:
+    """take_off_the_list's writes, for the authority under the voice lock."""
     with config_mod.voice_lock():
         state = read_playback_state()
         if not (state.get("paused") and state.get("paused_by") == "user"):

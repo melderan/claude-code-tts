@@ -241,13 +241,11 @@ def session_muted(session_id: str, raw: dict) -> bool:
 
     Its own flag, else the global mute, else default_muted for a session with no file. For a
     speaker no hook gates, such as the daemon's TLDL reel, so `mute --all` silences it too.
+    Read from mutes.d (mutes.py, 9.100.0).
     """
-    flag = session_read(session_id).get("muted")
-    if flag is not None:
-        return bool(flag)
-    if raw.get("muted"):
-        return True
-    return bool(raw.get("default_muted")) and not session_file(session_id).exists()
+    from claude_code_tts import mutes
+
+    return mutes.resolve(session_id, raw)
 
 
 def session_set(session_id: str, key: str, value: object) -> None:
@@ -275,9 +273,9 @@ def voice_lock(timeout_s: float = VOICE_LOCK_TIMEOUT_S) -> Generator[None]:
     thread: the bridge holds it while the room switch it calls takes it again. A holder that does
     not let go within timeout_s raises TimeoutError; nothing is written then. Over a sandbox's
     virtiofs mount flock holds inside one VM (2026-11-20) and does NOT reach the Mac: on
-    2026-12-05 a guest took at once the flock the running Mac daemon held on daemon.lock. A mute
-    from a sandbox is therefore not excluded from the bridge's compare-and-write; that needs one
-    lock authority (the daemon applying a sandbox's mute), not built yet (docs/http-bridge.md).
+    2026-12-05 a guest took at once the flock the running Mac daemon held on daemon.lock. So a
+    sandbox does not take this lock for a mute: mutes.py queues the mute and the daemon applies
+    it under this lock (9.100.0, docs/http-bridge.md).
     """
     with _voice_rlock:
         depth = getattr(_voice_depth, "n", 0)
@@ -316,28 +314,15 @@ def voice_marks() -> list[list[object]]:
     Part of the bridge's let_rev, so a page that read the list before any mute, of any room and
     by any writer, holds a revision that no longer matches. The global `muted` is the mute of
     every session with no flag of its own (roomvoice._muted), so it counts too (codex-tts, 12-05,
-    after the installer's menu toggle let a stale list pass the compare).
+    after the installer's menu toggle let a stale list pass the compare). Read from mutes.d
+    (mutes.py, 9.100.0), where no speed or persona write can move them.
     """
-    raw = load_raw_config()
-    marks: list[list[object]] = [
-        ["*default", bool(raw.get("default_muted"))],
-        ["*global", raw.get("muted") is True],
-    ]
-    try:
-        files = sorted(TTS_SESSIONS_DIR.glob("*.json"))
-    except OSError:
-        files = []
-    for sf in files:
-        try:
-            data = json.loads(sf.read_text())
-        except (OSError, ValueError):
-            continue
-        if isinstance(data, dict) and "muted" in data:
-            marks.append([sf.stem, data.get("muted") is True])
-    return marks
+    from claude_code_tts import mutes
+
+    return mutes.marks()
 
 
-def set_session_muted(session_id: str, muted: bool, source: dict | None = None) -> None:
+def set_session_muted(session_id: str, muted: bool, source: dict | None = None) -> dict:
     """Mute or unmute one session; a mute keeps who set it and when (`muted_from`), an unmute drops it.
 
     2026-12-01: a bare `claude-tts mute` at 11:40Z kept a room silent until JMO asked at
@@ -345,21 +330,16 @@ def set_session_muted(session_id: str, muted: bool, source: dict | None = None) 
     (the command, pid, the processes above it, host, session, time), written in the same file
     write as the flag so the two never disagree. A mute over a session already muted keeps the
     first writer, so "since" is when the session went silent; an unmute removes the record.
+
+    9.100.0: written to mutes.d by the mute authority (mutes.run), here on the daemon's machine,
+    else by the daemon; a mute also takes the session off a person's hold's let-through list.
+    The outcome is returned; ok False says it was not applied (yet), and why.
     """
-    with voice_lock():
-        atomic_write_json(session_file(session_id), apply_mute(session_read(session_id), muted, source))
+    from claude_code_tts import mutes
+
+    out = mutes.run({"op": "session", "sessions": [session_id], "muted": muted, "source": source})
     load_config(session_id)  # writes the card from the new state
-
-
-def apply_mute(data: dict, muted: bool, source: dict | None = None) -> dict:
-    """A session file's data with the mute set as set_session_muted sets it; data is changed and returned."""
-    already = data.get("muted") is True and isinstance(data.get("muted_from"), dict)
-    data["muted"] = muted
-    if not muted:
-        data.pop("muted_from", None)
-    elif source and not already:
-        data["muted_from"] = source
-    return data
+    return out
 
 
 def session_del(session_id: str, key: str) -> None:
@@ -597,8 +577,11 @@ def load_config(session_id: str | None = None) -> TTSConfig:
         return cfg
 
     cfg.mode = config.get("mode", "direct")
-    cfg.default_muted = config.get("default_muted", False)
-    cfg.global_muted = config.get("muted", False)
+    from claude_code_tts import mutes
+
+    every = mutes.all_state(config)  # mutes.d first (9.100.0), else config.json's keys
+    cfg.default_muted = every["default_muted"]
+    cfg.global_muted = every["muted"]
 
     # Determine effective persona: session > project > global
     session_persona = session_data.get("persona", "")
@@ -633,13 +616,8 @@ def load_config(session_id: str | None = None) -> TTSConfig:
 
     # Step 3: Determine mute state
     # Priority: session-level > global mute > default_muted for new sessions
-    session_muted = session_data.get("muted")
-    if session_muted is not None:
-        cfg.muted = bool(session_muted)
-    elif cfg.global_muted:
-        cfg.muted = True
-    elif cfg.default_muted and not sf.exists():
-        cfg.muted = True
+    # The session's own flag comes from mutes.d, which no speed or persona write reaches (9.100.0).
+    cfg.muted = mutes.resolve(sid, config, has_file=sf.exists())
 
     # Session overrides for speed and intermediate
     session_speed = session_data.get("speed")
