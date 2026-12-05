@@ -1914,11 +1914,23 @@ RENDER_CHUNK_CHARS = 400  # one loop pass synthesizes at most this much of a ren
 
 
 def render_chunks(text: str, limit: int = RENDER_CHUNK_CHARS) -> list[str]:
-    """The text in sentences, any sentence over limit cut at word boundaries; none empty."""
+    """The text in sentences, any sentence over limit cut at word boundaries; none empty, none over limit.
+
+    A single word longer than limit is cut at limit itself (codex-tts, 12-05, on 9.99.1:
+    "z" * 10000 came back as one 10,000-character chunk, one synthesis holding the loop).
+    """
     chunks: list[str] = []
     for sentence in split_sentences(text):
         piece = ""
         for word in sentence.split():
+            while len(word) > limit:
+                if piece:
+                    chunks.append(piece)
+                    piece = ""
+                chunks.append(word[:limit])
+                word = word[limit:]
+            if not word:
+                continue
             if piece and len(piece) + 1 + len(word) > limit:
                 chunks.append(piece)
                 piece = word

@@ -314,6 +314,19 @@ def test_render_chunks_are_sentences_and_a_long_one_is_cut_at_words() -> None:
     assert d.render_chunks("   ") == []
 
 
+def test_a_word_longer_than_a_chunk_is_cut_at_the_limit() -> None:
+    """codex-tts, 12-05, on 9.99.1: filter_text("z" * 10000) came back as one 10,000-character chunk."""
+    from claude_code_tts.filter import filter_text
+
+    text = filter_text("z" * 10000)
+    chunks = d.render_chunks(text)
+    assert chunks and all(len(c) <= d.RENDER_CHUNK_CHARS for c in chunks)
+    assert "".join(chunks) == text
+    mixed = d.render_chunks("a " + "z" * 250 + " b c", limit=100)
+    assert mixed == ["a", "z" * 100, "z" * 100, "z" * 50 + " b c"]
+    assert d.render_chunks("z" * 200, limit=100) == ["z" * 100, "z" * 100], "an exact multiple leaves no empty chunk"
+
+
 def test_a_long_render_does_not_hold_the_loop(home: Path) -> None:
     """codex-tts, 12-05, on 9.99.0: while a long clip is made, queued speech still plays and the loop beats."""
     import importlib.util
